@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
+import 'api_service.dart';
 import 'room_attendance_api_service.dart';
 
 /// Isolated offline queue for Hostel Room Attendance.
@@ -34,6 +35,10 @@ class RoomSyncService {
     if (_isFlushing) return {'synced': 0, 'duplicates': 0, 'errors': 0};
     _isFlushing = true;
     try {
+      final token = await ApiService.getSavedToken();
+      if (token == null || token.isEmpty) {
+        return {'synced': 0, 'duplicates': 0, 'errors': 0};
+      }
       final box = await _openBox();
       if (box.isEmpty) return {'synced': 0, 'duplicates': 0, 'errors': 0};
 

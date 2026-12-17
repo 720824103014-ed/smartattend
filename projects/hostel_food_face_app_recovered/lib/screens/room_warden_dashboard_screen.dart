@@ -49,7 +49,8 @@ class _RoomWardenDashboardScreenState extends State<RoomWardenDashboardScreen> {
       final uname = await ApiService.getSavedUsername();
       if (uname != null && uname.isNotEmpty) _wardenName = uname;
 
-      // Ensure face templates are cached locally in SQLite for offline rear-camera verification
+      // Ensure face templates are cached locally in SQLite and flush any queued room events
+      await RoomSyncService.instance.flushPendingEvents().catchError((_) => <String, int>{});
       await SyncService.instance.loadFaceCacheFromSqlite();
       if (SyncService.instance.cachedFaces.isEmpty) {
         await SyncService.instance.syncDownStudentsAndTemplates().catchError((_) => <String, int>{});

@@ -78,7 +78,7 @@ class MealLogs extends Table {
 
 @DriftDatabase(tables: [Students, MealLogs])
 class AppDatabase extends _$AppDatabase {
-  AppDatabase() : super(_openConnection());
+  AppDatabase([QueryExecutor? executor]) : super(executor ?? _openConnection());
 
   @override
   int get schemaVersion => 3;
@@ -124,21 +124,22 @@ class AppDatabase extends _$AppDatabase {
   Future<void> upsertStudentsBatch(List<StudentsCompanion> entries) async {
     if (entries.isEmpty) return;
     await transaction(() async {
+      final existingRows = await select(students).get();
+      final existingIdByUuid = <String, int>{
+        for (final row in existingRows) row.studentUuid: row.id,
+      };
+      final resolved = <StudentsCompanion>[];
       for (final entry in entries) {
-        final uuid = entry.studentUuid.value;
-        final existing = await (select(students)
-              ..where((t) => t.studentUuid.equals(uuid)))
-            .getSingleOrNull();
-        if (existing != null) {
-          await (update(students)..where((t) => t.studentUuid.equals(uuid)))
-              .write(entry);
+        final existingId = existingIdByUuid[entry.studentUuid.value];
+        if (existingId != null) {
+          resolved.add(entry.copyWith(id: Value(existingId)));
         } else {
-          await into(students).insert(
-            entry,
-            mode: InsertMode.insertOrReplace,
-          );
+          resolved.add(entry);
         }
       }
+      await batch((b) {
+        b.insertAllOnConflictUpdate(students, resolved);
+      });
     });
   }
 
@@ -182,13 +183,35 @@ class AppDatabase extends _$AppDatabase {
   }
 
   Future<int> insertMealLog(MealLogsCompanion mealLog) {
-    return into(mealLogs).insert(mealLog, mode: InsertMode.insertOrIgnore);
+    return transaction(() async {
+      final existing = await findMealLog(
+        studentUuid: mealLog.studentUuid.value,
+        date: mealLog.date.value,
+        meal: mealLog.meal.value,
+      );
+      if (existing != null) return 0;
+      await into(mealLogs).insert(mealLog, mode: InsertMode.insertOrIgnore);
+      return 1;
+    });
   }
 
   Future<void> upsertSyncedMealLogs(List<MealLogsCompanion> entries) async {
     if (entries.isEmpty) return;
-    await batch((b) {
-      b.insertAll(mealLogs, entries, mode: InsertMode.insertOrIgnore);
+    await transaction(() async {
+      await batch((b) {
+        b.insertAll(mealLogs, entries, mode: InsertMode.insertOrIgnore);
+        for (final e in entries) {
+          b.update(
+            mealLogs,
+            const MealLogsCompanion(isSynced: Value(true)),
+            where: (t) =>
+                t.studentUuid.equals(e.studentUuid.value) &
+                t.date.equals(e.date.value) &
+                t.meal.equals(e.meal.value) &
+                t.isSynced.equals(false),
+          );
+        }
+      });
     });
   }
 
@@ -230,6 +253,22 @@ class AppDatabase extends _$AppDatabase {
     await (update(mealLogs)
           ..where((t) => t.attendanceUuid.isIn(attendanceUuids)))
         .write(const MealLogsCompanion(isSynced: Value(true)));
+  }
+
+  Future<void> ensureAttendanceUuid(
+    String studentUuid,
+    String date,
+    String meal,
+    String attendanceUuid,
+  ) async {
+    await (update(mealLogs)
+          ..where(
+            (t) =>
+                t.studentUuid.equals(studentUuid) &
+                t.date.equals(date) &
+                t.meal.equals(meal),
+          ))
+        .write(MealLogsCompanion(attendanceUuid: Value(attendanceUuid)));
   }
 
   Future<MealLog?> findMealLog({

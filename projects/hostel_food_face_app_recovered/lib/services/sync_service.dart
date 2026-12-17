@@ -7,6 +7,7 @@ import 'package:hive_flutter/hive_flutter.dart';
 import 'package:uuid/uuid.dart';
 
 import '../database/app_database.dart';
+import '../face_embedding_service.dart';
 import 'api_service.dart';
 
 class CachedStudentFace {
@@ -41,6 +42,8 @@ class CachedStudentFace {
   });
 
   bool get hasArcFace => arcfaceEmbeddings.isNotEmpty;
+  bool get hasLegacyOnly => arcfaceEmbeddings.isEmpty && legacyEmbedding != null;
+  bool get needsArcFaceReenrollment => isActive && arcfaceEmbeddings.isEmpty;
 
   Map<String, dynamic> toMap() => {
         'student_uuid': studentUuid,
@@ -69,9 +72,18 @@ class SyncService {
   final AppDatabase _db = AppDatabase();
   Timer? _autoSyncTimer;
   bool _isSyncing = false;
+  final Set<String> _inFlightMealKeys = {};
   List<CachedStudentFace> _memoryFaceCache = [];
+  FastArcFaceGallery _fastGallery = FastArcFaceGallery.empty;
+  FaceMatchConfig _matchConfig = FaceMatchConfig.productionDefault;
+  FaceQualityConfig _qualityConfig = FaceQualityConfig.standard;
+  LivenessConfig _livenessConfig = LivenessConfig.standard;
 
   List<CachedStudentFace> get cachedFaces => _memoryFaceCache;
+  FastArcFaceGallery get fastGallery => _fastGallery;
+  FaceMatchConfig get matchConfig => _matchConfig;
+  FaceQualityConfig get qualityConfig => _qualityConfig;
+  LivenessConfig get livenessConfig => _livenessConfig;
 
   void initialize() {
     // Load SQLite face cache immediately for instant offline recognition
@@ -89,10 +101,32 @@ class SyncService {
     _db.close();
   }
 
+  void _applyBiometricConfigMap(Map<String, dynamic> cfg) {
+    _matchConfig = FaceMatchConfig.fromJson(cfg);
+    _qualityConfig = FaceQualityConfig.fromJson(cfg);
+    _livenessConfig = LivenessConfig.fromJson(cfg);
+  }
+
+  Future<void> _loadSavedBiometricConfig() async {
+    try {
+      final box = Hive.isBoxOpen('sync_meta')
+          ? Hive.box('sync_meta')
+          : await Hive.openBox('sync_meta');
+      final raw = box.get('biometric_config')?.toString();
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          _applyBiometricConfigMap(Map<String, dynamic>.from(decoded));
+        }
+      }
+    } catch (_) {}
+  }
+
   // -----------------------------------------------------------------------
   // SQLITE IN-MEMORY CACHE FOR FAST FACE RETRIEVAL
   // -----------------------------------------------------------------------
   Future<List<CachedStudentFace>> loadFaceCacheFromSqlite() async {
+    await _loadSavedBiometricConfig();
     try {
       final rows = await _db.getAllStudents();
       final list = <CachedStudentFace>[];
@@ -147,6 +181,7 @@ class SyncService {
         );
       }
       _memoryFaceCache = list;
+      _fastGallery = FastArcFaceGallery.fromMaps(list.map((e) => e.toMap()));
       return list;
     } catch (e) {
       debugPrint('SQLITE CACHE LOAD ERROR: $e');
@@ -195,8 +230,29 @@ class SyncService {
     });
   }
 
+  static List<double>? _decodeTemplateVector(Map t) {
+    final b64 = t['embedding_b64']?.toString();
+    if (b64 != null && b64.isNotEmpty) {
+      final rawBytes = base64Decode(b64);
+      final bd = ByteData.sublistView(rawBytes);
+      final count = rawBytes.lengthInBytes ~/ 4;
+      if (count > 0) {
+        return List<double>.generate(
+          count,
+          (i) => bd.getFloat32(i * 4, Endian.little),
+        );
+      }
+    }
+    final emb = t['embedding'];
+    if (emb is List && emb.isNotEmpty) {
+      return emb.map((e) => (e as num).toDouble()).toList();
+    }
+    return null;
+  }
+
   Future<Map<String, int>> syncDownStudentsAndTemplates({
     bool fullSync = false,
+    int pageSize = 500,
   }) async {
     try {
       final metaBox = Hive.isBoxOpen('sync_meta')
@@ -210,22 +266,46 @@ class SyncService {
       final bool runFullSync =
           fullSync || lastSyncTime == null || existingStudents.isEmpty;
 
-      final bundle = await ApiService.syncBundle(
-        since: runFullSync ? null : lastSyncTime,
-      );
+      final rawStudents = <dynamic>[];
+      final rawTemplates = <dynamic>[];
+      final rawTodayAttendance = <dynamic>[];
+      String? serverTime;
+      Map<String, dynamic>? bioCfgMap;
 
-      final rawStudents = (bundle['students'] as List?) ?? [];
-      final rawTemplates = (bundle['templates'] as List?) ?? [];
-      final rawTodayAttendance = (bundle['today_attendance'] as List?) ?? [];
+      int offset = 0;
+      while (true) {
+        final bundle = await ApiService.syncBundle(
+          since: runFullSync ? null : lastSyncTime,
+          offset: offset,
+          limit: pageSize,
+          compact: true,
+        );
+
+        serverTime ??= bundle['server_time']?.toString();
+        if (bioCfgMap == null && bundle['biometric_config'] is Map) {
+          bioCfgMap = Map<String, dynamic>.from(bundle['biometric_config'] as Map);
+        }
+        rawStudents.addAll((bundle['students'] as List?) ?? const []);
+        rawTemplates.addAll((bundle['templates'] as List?) ?? const []);
+        if (offset == 0) {
+          rawTodayAttendance.addAll((bundle['today_attendance'] as List?) ?? const []);
+        }
+
+        final hasMore = bundle['has_more'] == true;
+        if (!hasMore) break;
+        final nextOffset = (bundle['next_offset'] as num?)?.toInt();
+        if (nextOffset == null || nextOffset <= offset) break;
+        offset = nextOffset;
+      }
 
       final arcfaceByStudent = <String, List<List<double>>>{};
       final legacyByStudent = <String, List<double>>{};
       for (final t in rawTemplates) {
         if (t is! Map) continue;
         final uuid = t['student_uuid']?.toString();
-        final emb = t['embedding'];
-        if (uuid == null || emb is! List || emb.isEmpty) continue;
-        final vec = emb.map((e) => (e as num).toDouble()).toList();
+        if (uuid == null) continue;
+        final vec = _decodeTemplateVector(t);
+        if (vec == null || vec.isEmpty) continue;
         final dim = (t['embedding_dimension'] as num?)?.toInt() ?? vec.length;
         if (dim == 128) {
           arcfaceByStudent.putIfAbsent(uuid, () => []).add(vec);
@@ -341,13 +421,17 @@ class SyncService {
       }
       await _db.upsertSyncedMealLogs(todayEntries);
 
-      final serverTime = bundle['server_time']?.toString();
       await metaBox.put(
         'last_students_sync',
         (serverTime != null && DateTime.tryParse(serverTime) != null)
             ? serverTime
             : DateTime.now().toUtc().toIso8601String(),
       );
+
+      if (bioCfgMap != null) {
+        _applyBiometricConfigMap(bioCfgMap);
+        await metaBox.put('biometric_config', jsonEncode(bioCfgMap));
+      }
 
       await loadFaceCacheFromSqlite();
 
@@ -381,77 +465,129 @@ class SyncService {
     String verificationMethod = 'Face Recognition',
     double? matchScore,
     String? deviceId,
+    bool optimisticUpload = false,
+    void Function(String status, String message)? onBackgroundUploadComplete,
   }) async {
-    // 1. Fast local SQLite duplicate check (student_uuid + date + meal)
-    final existing = await _db.findMealLog(
-      studentUuid: studentUuid,
-      date: date,
-      meal: meal,
-    );
-    if (existing != null) {
+    // 0. Guard against concurrent taps / auto-flush on the same meal key
+    final mealKey = '${studentUuid}_${date}_$meal';
+    if (_inFlightMealKeys.contains(mealKey)) {
       return {
         'status': 'duplicate',
-        'message': 'Attendance already marked for this meal ($meal).',
+        'message': 'Attendance is already being recorded for $name ($meal).',
       };
     }
+    _inFlightMealKeys.add(mealKey);
+    var delegatedToBackground = false;
 
-    final attUuid = const Uuid().v4();
-    final now = DateTime.now().toUtc();
-
-    // 2. Save locally in SQLite first (isSynced = false)
-    await _db.insertMealLog(
-      MealLogsCompanion.insert(
-        attendanceUuid: Value(attUuid),
-        studentUuid: studentUuid,
-        name: name,
-        rollNumber: rollNumber,
-        college: Value(campusCode),
-        hostelCode: Value(hostelCode),
-        department: Value(department),
-        year: Value(year),
-        meal: meal,
-        date: date,
-        timestamp: now,
-        verificationMethod: Value(verificationMethod),
-        matchScore: Value(matchScore),
-        isSynced: const Value(false),
-      ),
-    );
-
-    // 3. Try immediate upload to central PostgreSQL backend
     try {
-      final res = await ApiService.recordAttendance(
+      // 1. Fast local SQLite duplicate check (student_uuid + date + meal)
+      final existing = await _db.findMealLog(
         studentUuid: studentUuid,
-        meal: meal,
         date: date,
-        attendanceUuid: attUuid,
-        verificationMethod: verificationMethod,
-        matchScore: matchScore,
-        deviceId: deviceId ?? 'android_warden_device',
+        meal: meal,
       );
-
-      await _db.markMealLogSynced(studentUuid: studentUuid, date: date, meal: meal);
-
-      return {
-        'status': 'synced',
-        'message': '$name – $meal marked & synced to server.',
-        'data': res,
-      };
-    } catch (e) {
-      final msg = e.toString().toLowerCase();
-      if (msg.contains('409') || msg.contains('already marked')) {
-        await _db.markMealLogSynced(studentUuid: studentUuid, date: date, meal: meal);
+      if (existing != null) {
         return {
           'status': 'duplicate',
           'message': 'Attendance already marked for this meal ($meal).',
         };
       }
 
-      debugPrint('Offline/unreachable – meal log queued in SQLite: $attUuid');
-      return {
-        'status': 'offline_queued',
-        'message': '$name – $meal saved in SQLite. Will sync automatically when online.',
-      };
+      final attUuid = const Uuid().v4();
+      final now = DateTime.now().toUtc();
+      final effectiveScore =
+          verificationMethod == 'Manual' ? null : matchScore;
+
+      // 2. Save locally in SQLite first (isSynced = false).
+      // If another row won the primary-key race, insertOrIgnore returns 0.
+      final inserted = await _db.insertMealLog(
+        MealLogsCompanion.insert(
+          attendanceUuid: Value(attUuid),
+          studentUuid: studentUuid,
+          name: name,
+          rollNumber: rollNumber,
+          college: Value(campusCode),
+          hostelCode: Value(hostelCode),
+          department: Value(department),
+          year: Value(year),
+          meal: meal,
+          date: date,
+          timestamp: now,
+          verificationMethod: Value(verificationMethod),
+          matchScore: Value(effectiveScore),
+          isSynced: const Value(false),
+        ),
+      );
+      if (inserted == 0) {
+        return {
+          'status': 'duplicate',
+          'message': 'Attendance already marked for this meal ($meal).',
+        };
+      }
+
+      Future<Map<String, dynamic>> uploadNow() async {
+        try {
+          final res = await ApiService.recordAttendance(
+            studentUuid: studentUuid,
+            meal: meal,
+            date: date,
+            attendanceUuid: attUuid,
+            verificationMethod: verificationMethod,
+            matchScore: effectiveScore,
+            deviceId: deviceId ?? 'android_warden_device',
+          );
+
+          await _db.markMealLogSynced(studentUuid: studentUuid, date: date, meal: meal);
+
+          return {
+            'status': 'synced',
+            'message': '$name – $meal marked & synced to server.',
+            'data': res,
+          };
+        } catch (e) {
+          final msg = e.toString().toLowerCase();
+          if (msg.contains('409') || msg.contains('already marked')) {
+            await _db.markMealLogSynced(studentUuid: studentUuid, date: date, meal: meal);
+            return {
+              'status': 'duplicate',
+              'message': 'Attendance already marked for this meal ($meal).',
+            };
+          }
+
+          debugPrint('Offline/unreachable – meal log queued in SQLite: $attUuid');
+          return {
+            'status': 'offline_queued',
+            'message': '$name – $meal saved in SQLite. Will sync automatically when online.',
+          };
+        }
+      }
+
+      // 3a. Optimistic SQLite-first path for sub-second warden throughput:
+      // return immediately after SQLite commit and upload asynchronously.
+      if (optimisticUpload) {
+        delegatedToBackground = true;
+        unawaited(
+          uploadNow().then((outcome) {
+            onBackgroundUploadComplete?.call(
+              outcome['status']?.toString() ?? 'offline_queued',
+              outcome['message']?.toString() ?? '',
+            );
+          }).whenComplete(() {
+            _inFlightMealKeys.remove(mealKey);
+          }),
+        );
+        return {
+          'status': 'optimistic_queued',
+          'message': '$name – $meal marked locally (syncing to server...).',
+        };
+      }
+
+      // 3b. Blocking immediate upload path
+      return await uploadNow();
+    } finally {
+      if (!delegatedToBackground) {
+        _inFlightMealKeys.remove(mealKey);
+      }
     }
   }
 
@@ -468,24 +604,34 @@ class SyncService {
         _isSyncing = false;
         return 0;
       }
-      final unsynced = await _db.getUnsyncedMealLogs();
+      final unsyncedAll = await _db.getUnsyncedMealLogs();
+      final unsynced = unsyncedAll
+          .where((r) => !_inFlightMealKeys.contains('${r.studentUuid}_${r.date}_${r.meal}'))
+          .toList();
       if (unsynced.isEmpty) {
         _isSyncing = false;
         return 0;
       }
 
-      final items = unsynced.map((row) {
-        return <String, dynamic>{
-          'attendance_uuid': row.attendanceUuid ?? const Uuid().v4(),
+      final items = <Map<String, dynamic>>[];
+      for (final row in unsynced) {
+        var attId = row.attendanceUuid;
+        if (attId == null || attId.isEmpty) {
+          attId = const Uuid().v4();
+          await _db.ensureAttendanceUuid(row.studentUuid, row.date, row.meal, attId);
+        }
+        items.add({
+          'attendance_uuid': attId,
           'student_uuid': row.studentUuid,
           'meal': row.meal,
           'date': row.date,
           'timestamp': row.timestamp.toUtc().toIso8601String(),
           'verification_method': row.verificationMethod,
-          'match_score': row.matchScore,
+          'match_score':
+              row.verificationMethod == 'Manual' ? null : row.matchScore,
           'device_id': 'android_warden_device',
-        };
-      }).toList();
+        });
+      }
 
       debugPrint('FLUSHING ${items.length} SQLITE MEAL LOGS TO BACKEND...');
       final result = await ApiService.batchSyncAttendance(items);

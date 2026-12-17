@@ -228,18 +228,50 @@ class ApiService {
     int? campusId,
     int? hostelId,
     bool? isActive,
+    int skip = 0,
+    int limit = 1000,
   }) async {
-    final queryParams = <String, String>{};
+    final queryParams = <String, String>{
+      'skip': skip.toString(),
+      'limit': limit.toString(),
+    };
     if (search != null && search.isNotEmpty) queryParams['search'] = search;
     if (campusId != null) queryParams['campus_id'] = campusId.toString();
     if (hostelId != null) queryParams['hostel_id'] = hostelId.toString();
     if (isActive != null) queryParams['is_active'] = isActive.toString();
 
     final uri = Uri.parse('$baseUrl/admin/students').replace(
-      queryParameters: queryParams.isEmpty ? null : queryParams,
+      queryParameters: queryParams,
     );
     final response = await _authorizedRequest(method: 'GET', uri: uri);
     return _decodeList(response, 'students list');
+  }
+
+  /// Fetches all matching students across pages so 5,000+ rosters never
+  /// truncate at the backend's single-request page limit.
+  static Future<List<Map<String, dynamic>>> getAllStudentsPaged({
+    String? search,
+    int? campusId,
+    int? hostelId,
+    bool? isActive,
+    int pageSize = 500,
+  }) async {
+    final all = <Map<String, dynamic>>[];
+    int skip = 0;
+    while (true) {
+      final page = await getStudents(
+        search: search,
+        campusId: campusId,
+        hostelId: hostelId,
+        isActive: isActive,
+        skip: skip,
+        limit: pageSize,
+      );
+      all.addAll(page);
+      if (page.length < pageSize) break;
+      skip += page.length;
+    }
+    return all;
   }
 
   static Future<Map<String, dynamic>> updateStudent({
@@ -359,14 +391,71 @@ class ApiService {
     return _decodeList(response, 'save face templates batch');
   }
 
+  static Future<Map<String, dynamic>> getStudentsNeedingReenrollment() async {
+    final response = await _authorizedRequest(
+      method: 'GET',
+      endpoint: '/admin/students/reenrollment-needed',
+    );
+    return _decodeMap(response);
+  }
+
+  static Future<Map<String, dynamic>> checkFaceDuplicate({
+    required List<List<double>> templates,
+    String? excludeStudentUuid,
+    double threshold = 0.56,
+  }) async {
+    final response = await _authorizedRequest(
+      method: 'POST',
+      endpoint: '/admin/students/check-face-duplicate',
+      body: {
+        'templates': templates,
+        if (excludeStudentUuid != null)
+          'exclude_student_uuid': excludeStudentUuid,
+        'threshold': threshold,
+      },
+    );
+    return _decodeMap(response);
+  }
+
+  static Future<Map<String, dynamic>> getBiometricConfig() async {
+    final response = await _authorizedRequest(
+      method: 'GET',
+      endpoint: '/config/biometrics',
+    );
+    return _decodeMap(response);
+  }
+
+  static Future<Map<String, dynamic>> updateBiometricConfig(
+    Map<String, dynamic> payload,
+  ) async {
+    final response = await _authorizedRequest(
+      method: 'PUT',
+      endpoint: '/admin/config/biometrics',
+      body: payload,
+    );
+    return _decodeMap(response);
+  }
+
   // --------------------------------------------------
   // SYNCHRONIZATION (DELTA SYNC FOR WARDEN)
   // --------------------------------------------------
 
-  static Future<Map<String, dynamic>> syncBundle({DateTime? since}) async {
+  static Future<Map<String, dynamic>> syncBundle({
+    DateTime? since,
+    int offset = 0,
+    int? limit,
+    bool compact = false,
+  }) async {
     final queryParams = <String, String>{};
     if (since != null) {
       queryParams['since'] = since.toUtc().toIso8601String();
+    }
+    if (limit != null) {
+      queryParams['offset'] = offset.toString();
+      queryParams['limit'] = limit.toString();
+    }
+    if (compact) {
+      queryParams['compact'] = 'true';
     }
     final uri = Uri.parse('$baseUrl/sync/bundle').replace(
       queryParameters: queryParams.isEmpty ? null : queryParams,
@@ -423,13 +512,15 @@ class ApiService {
     double? matchScore,
     String? deviceId,
   }) async {
+    final effectiveScore =
+        verificationMethod == 'Manual' ? null : matchScore;
     final body = <String, dynamic>{
       'student_uuid': studentUuid,
       'meal': meal,
       'date': date,
       if (attendanceUuid != null) 'attendance_uuid': attendanceUuid,
       'verification_method': verificationMethod,
-      if (matchScore != null) 'match_score': matchScore,
+      if (effectiveScore != null) 'match_score': effectiveScore,
       if (deviceId != null) 'device_id': deviceId,
     };
 

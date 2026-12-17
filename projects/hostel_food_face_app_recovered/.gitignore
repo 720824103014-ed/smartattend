@@ -36,3 +36,8 @@ __pycache__/
 *.sqlite3
 *.db
 student_photos/
+eval_dataset/
+consented_dataset/
+test_photos/
+eval_results/
+eval_report.json

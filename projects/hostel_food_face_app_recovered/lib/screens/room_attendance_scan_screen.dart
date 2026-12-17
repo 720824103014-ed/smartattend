@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 import 'package:face_detection_tflite/face_detection_tflite.dart' as face_tflite;
 import 'package:flutter/material.dart';
-import 'package:image/image.dart' as img;
+import 'package:flutter_litert/flutter_litert.dart' show rotationForFrame;
 import 'package:uuid/uuid.dart';
 
 import '../face_embedding_service.dart';
@@ -35,11 +37,18 @@ class _RoomAttendanceScanScreenState extends State<RoomAttendanceScanScreen> {
   bool _cameraReady = false;
   String? _cameraError;
   bool _isScanning = false;
+  bool _isCaptureInFlight = false;
+  bool _isDisposing = false;
+  bool _showManualFallback = false;
+  double? _lastUnsureScore;
+  CameraImage? _latestCameraImage;
+  DateTime? _latestFrameAt;
   String _statusMessage = 'Initializing rear camera...';
 
   int? _sessionId;
   final String _sessionType = 'Night';
   Map<String, dynamic>? _summary;
+  List<Map<String, dynamic>> _roomAssignedStudents = [];
 
   String? _bannerText;
   Color _bannerColor = Colors.blueGrey;
@@ -53,7 +62,17 @@ class _RoomAttendanceScanScreenState extends State<RoomAttendanceScanScreen> {
 
   @override
   void dispose() {
-    _cameraController?.dispose();
+    _isDisposing = true;
+    final ctrl = _cameraController;
+    _cameraController = null;
+    if (ctrl != null) {
+      if (ctrl.value.isStreamingImages) {
+        try {
+          unawaited(ctrl.stopImageStream().catchError((_) {}));
+        } catch (_) {}
+      }
+      ctrl.dispose();
+    }
     _faceDetector?.dispose();
     _embeddingService?.close();
     super.dispose();
@@ -94,10 +113,18 @@ class _RoomAttendanceScanScreenState extends State<RoomAttendanceScanScreen> {
         rearCam,
         ResolutionPreset.medium,
         enableAudio: false,
-        imageFormatGroup: ImageFormatGroup.yuv420,
+        imageFormatGroup: Platform.isAndroid
+            ? ImageFormatGroup.yuv420
+            : (Platform.isIOS ? ImageFormatGroup.bgra8888 : null),
       );
       _cameraController = controller;
       await controller.initialize();
+      try {
+        await controller.startImageStream((camImg) {
+          _latestCameraImage = camImg;
+          _latestFrameAt = DateTime.now();
+        });
+      } catch (_) {}
 
       _faceDetector = await face_tflite.FaceDetector.create(
         model: face_tflite.FaceDetectionModel.backCamera,
@@ -110,6 +137,12 @@ class _RoomAttendanceScanScreenState extends State<RoomAttendanceScanScreen> {
           await SyncService.instance.syncDownStudentsAndTemplates();
         } catch (_) {}
       }
+
+      try {
+        _roomAssignedStudents = await RoomAttendanceApiService.getRoomStudents(
+          widget.room['id'] as int,
+        );
+      } catch (_) {}
 
       if (mounted) {
         setState(() {
@@ -127,168 +160,509 @@ class _RoomAttendanceScanScreenState extends State<RoomAttendanceScanScreen> {
     }
   }
 
+  Future<CanonicalFrame?> _captureCanonicalFrame() async {
+    if (_isCaptureInFlight ||
+        _isDisposing ||
+        _cameraController == null ||
+        !_cameraController!.value.isInitialized) {
+      return null;
+    }
+    _isCaptureInFlight = true;
+    try {
+      final camImg = _latestCameraImage;
+      final frameAt = _latestFrameAt;
+      if (camImg != null &&
+          frameAt != null &&
+          DateTime.now().difference(frameAt).inMilliseconds < 600) {
+        int rotDeg = 0;
+        if (Platform.isAndroid || Platform.isIOS) {
+          final rot = rotationForFrame(
+            width: camImg.width,
+            height: camImg.height,
+            sensorOrientation: _cameraController!.description.sensorOrientation,
+            isFrontCamera:
+                _cameraController!.description.lensDirection ==
+                CameraLensDirection.front,
+            deviceOrientation: _cameraController!.value.deviceOrientation,
+          );
+          rotDeg = FacePreprocessor.rotationToDegrees(rot);
+        }
+        final canonical = FacePreprocessor.canonicalizeCameraImage(
+          camImg,
+          rotationDegrees: rotDeg,
+          sourceLabel: 'roomAttendanceStream',
+        );
+        if (canonical != null && canonical.canonicalBytes.isNotEmpty) {
+          return canonical;
+        }
+      }
+      if (_cameraController!.value.isTakingPicture) return null;
+      final photo = await _cameraController!.takePicture();
+      final bytes = await photo.readAsBytes();
+      if (bytes.isEmpty) {
+        FacePreprocessor.logCaptureDiagnostics(
+          stage: 'roomAttendanceTakePicture',
+          filePath: photo.path,
+          bytes: bytes,
+          note: 'empty-file',
+        );
+        return null;
+      }
+      return FacePreprocessor.canonicalizeImageBytes(
+        bytes,
+        sourceLabel: 'roomAttendanceTakePicture',
+        filePath: photo.path,
+      );
+    } finally {
+      _isCaptureInFlight = false;
+    }
+  }
+
+  void _setUnsureState(String reason, {double? bestScore}) {
+    if (!mounted) return;
+    setState(() {
+      _showManualFallback = true;
+      _lastUnsureScore = bestScore;
+      _bannerText = 'IDENTITY NOT CONFIRMED — NOTHING MARKED';
+      _bannerColor = Colors.orange.shade800;
+      _lastStudentInfo = null;
+      _statusMessage = reason;
+    });
+  }
+
   Future<void> _scanStudentFace() async {
-    if (_isScanning || !_cameraReady || _cameraController == null || _faceDetector == null) return;
+    if (_isScanning ||
+        !_cameraReady ||
+        _cameraController == null ||
+        _faceDetector == null ||
+        _embeddingService == null) {
+      return;
+    }
+
     setState(() {
       _isScanning = true;
-      _statusMessage = 'Capturing & verifying face...';
+      _showManualFallback = false;
+      _lastUnsureScore = null;
+      _statusMessage = 'Starting 3-frame ArcFace verification...';
     });
 
     try {
-      final photo = await _cameraController!.takePicture();
-      final bytes = await photo.readAsBytes();
-      final decoded = img.decodeImage(bytes);
-      if (decoded == null) {
-        setState(() => _statusMessage = 'Invalid camera frame – Try again.');
-        return;
-      }
-
-      final faces = await _faceDetector!.detectFacesFromBytes(
-        bytes,
-        mode: face_tflite.FaceDetectionMode.standard,
-      );
-      if (faces.length != 1) {
-        setState(() {
-          _bannerText = 'IDENTITY NOT VERIFIED';
-          _bannerColor = Colors.red;
-          _lastStudentInfo = null;
-          _statusMessage = faces.isEmpty
-              ? 'No face detected – Point rear camera clearly at student.'
-              : 'Multiple faces detected – Scan one student at a time.';
-        });
-        return;
-      }
-
-      final qualityErr = FaceEmbeddingService.validateFaceQuality(
-        faces.first,
-        imageWidth: decoded.width,
-        imageHeight: decoded.height,
-      );
-      if (qualityErr != null) {
-        setState(() => _statusMessage = qualityErr);
-        return;
-      }
-
       final cached = SyncService.instance.cachedFaces;
-      if (cached.isEmpty) {
-        setState(() => _statusMessage = 'No student face templates cached. Tap Sync first.');
+      final arcFaceReady = cached.where((s) => s.hasArcFace).toList();
+      if (cached.isEmpty || arcFaceReady.isEmpty) {
+        _setUnsureState(
+          'No ArcFace 128-d templates cached. Sync templates or verify manually.',
+        );
         return;
       }
 
-      final useArcFace = cached.any((s) => s.hasArcFace);
-      final liveEmbedding = useArcFace
-          ? _embeddingService!.getArcFaceEmbeddingFromImage(decoded, face: faces.first)
-          : await _embeddingService!.getEmbedding(photo.path, detector: _faceDetector);
+      final matchCfg = SyncService.instance.matchConfig;
+      final qualCfg = SyncService.instance.qualityConfig;
+      final liveCfg = SyncService.instance.livenessConfig;
+      final requiredFrames = matchCfg.requiredConsecutiveFrames;
+      final maxAttempts = requiredFrames + 3;
+      const int maxDecodeRetries = 3;
+      int decodeErrors = 0;
+      final tracker = ConsecutiveMatchTracker(requiredFrames: requiredFrames);
+      final livenessFeatures = <FrameLivenessFeatures>[];
+      ({Map<String, dynamic> student, double avgScore, double minMargin})? confirmed;
+      String lastReason = 'Could not confirm identity cleanly.';
+      double? lastScore;
 
-      if (liveEmbedding == null) {
-        setState(() => _statusMessage = 'Could not align face cleanly – Retry.');
+      for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (!mounted || _isDisposing) return;
+        setState(() {
+          _statusMessage =
+              'Verifying frame ${tracker.currentCount + 1}/$requiredFrames (hold steady, blink slightly)...';
+        });
+
+        final canonical = await _captureCanonicalFrame();
+        if (canonical == null || canonical.canonicalBytes.isEmpty) {
+          tracker.reset();
+          livenessFeatures.clear();
+          decodeErrors++;
+          lastReason =
+              'Camera frame unreadable — retrying ($decodeErrors/$maxDecodeRetries)...';
+          if (decodeErrors >= maxDecodeRetries) {
+            lastReason =
+                'Unable to read camera frames cleanly. Please retry or use Manual verification.';
+            break;
+          }
+          await Future.delayed(const Duration(milliseconds: 220));
+          continue;
+        }
+
+        final extraction = await _embeddingService!.processCanonicalFrame(
+          canonical,
+          detector: _faceDetector!,
+          qualityConfig: qualCfg,
+          livenessConfig: liveCfg,
+          sourceLabel: 'roomAttendanceScan',
+        );
+        if (extraction.isDecodeError) {
+          tracker.reset();
+          livenessFeatures.clear();
+          decodeErrors++;
+          lastReason =
+              'Camera frame unreadable — retrying ($decodeErrors/$maxDecodeRetries)...';
+          if (decodeErrors >= maxDecodeRetries) {
+            lastReason =
+                'Unable to read camera frames cleanly. Please retry or use Manual verification.';
+            break;
+          }
+          await Future.delayed(const Duration(milliseconds: 220));
+          continue;
+        }
+        decodeErrors = 0;
+        if (!extraction.ok || extraction.frame == null) {
+          tracker.reset();
+          livenessFeatures.clear();
+          lastReason = extraction.failureReason ?? 'Face quality check failed.';
+          await Future.delayed(const Duration(milliseconds: 220));
+          continue;
+        }
+
+        final frame = extraction.frame!;
+        final matchRes = _embeddingService!.matchEmbeddingFast(
+          liveEmbedding: frame.embedding,
+          gallery: SyncService.instance.fastGallery,
+          verifiedThreshold: matchCfg.verifiedThreshold,
+          singleCandidateThreshold: matchCfg.singleCandidateThreshold,
+          ambiguousFloor: matchCfg.ambiguousFloor,
+          minMargin: matchCfg.minMargin,
+        );
+        if (matchRes.bestScore > 0) lastScore = matchRes.bestScore;
+
+        if (matchRes.decision != MatchDecision.verified ||
+            matchRes.matchedStudent == null) {
+          tracker.reset();
+          livenessFeatures.clear();
+          lastReason = matchRes.reason;
+          await Future.delayed(const Duration(milliseconds: 90));
+          continue;
+        }
+
+        final uuid = (matchRes.matchedStudent!['student_uuid'] ??
+                matchRes.matchedStudent!['id'])
+            .toString();
+        if (tracker.currentCandidateUuid != null &&
+            tracker.currentCandidateUuid != uuid) {
+          livenessFeatures.clear();
+        }
+        livenessFeatures.add(frame.livenessFeatures);
+
+        final res = tracker.recordMatch(
+          studentUuid: uuid,
+          student: matchRes.matchedStudent!,
+          score: matchRes.bestScore,
+          margin: matchRes.margin,
+        );
+        if (res != null) {
+          confirmed = res;
+          break;
+        }
+
+        await Future.delayed(const Duration(milliseconds: 90));
+      }
+
+      if (confirmed == null) {
+        _setUnsureState(lastReason, bestScore: lastScore);
         return;
       }
 
-      final matchRes = _embeddingService!.matchEmbedding3Outcome(
-        liveEmbedding: liveEmbedding,
-        candidates: cached.map((e) => e.toMap()),
-        verifiedThreshold: useArcFace ? 0.58 : 0.83,
-        ambiguousFloor: useArcFace ? 0.45 : 0.72,
-        minMargin: useArcFace ? 0.08 : 0.05,
+      final livenessRes = LivenessChecker.verifyBurstLiveness(
+        livenessFeatures,
+        minTemporalMad: liveCfg.minTemporalMad,
+        maxGlareFraction: liveCfg.maxGlareFraction,
+        maxMoireRatio: liveCfg.maxMoireRatio,
       );
-
-      final eventUuid = const Uuid().v4();
-      final now = DateTime.now().toUtc();
-
-      if (matchRes.decision != MatchDecision.verified || matchRes.matchedStudent == null) {
-        if (_sessionId != null) {
-          await RoomAttendanceApiService.verifyStudent(
-            sessionId: _sessionId!,
-            eventUuid: eventUuid,
-            studentUuid: null,
-            verificationMethod: 'Unknown Rejected',
-            matchScore: matchRes.bestScore > 0 ? matchRes.bestScore : 0.0,
-            verifiedAt: now,
-          ).catchError((_) => <String, dynamic>{});
-        }
-        if (mounted) {
-          setState(() {
-            _bannerText = 'IDENTITY NOT VERIFIED';
-            _bannerColor = Colors.red;
-            _lastStudentInfo = null;
-            _statusMessage = matchRes.reason;
-          });
-        }
+      if (!livenessRes.isLive) {
+        _setUnsureState(livenessRes.reason, bestScore: confirmed.avgScore);
         return;
       }
 
-      final matched = matchRes.matchedStudent!;
-      final studentUuid = (matched['student_uuid'] ?? matched['id']).toString();
+      await _recordVerifiedStudent(
+        confirmed.student,
+        verificationMethod: 'Face Recognition',
+        matchScore: confirmed.avgScore,
+      );
+    } catch (e) {
+      FacePreprocessor.logCaptureDiagnostics(
+        stage: 'roomAttendanceScanCatch',
+        bytes: Uint8List(0),
+        note: 'error:$e',
+      );
+      _setUnsureState(
+        'Unable to read camera frames cleanly. Please retry or use Manual verification.',
+      );
+    } finally {
+      if (mounted) setState(() => _isScanning = false);
+    }
+  }
 
-      try {
-        if (_sessionId == null) {
-          final sess = await RoomAttendanceApiService.startSession(
-            roomId: widget.room['id'] as int,
-            sessionType: _sessionType,
-          );
-          _sessionId = sess['session_id'] as int?;
-        }
-        final apiRes = await RoomAttendanceApiService.verifyStudent(
+  Future<void> _recordVerifiedStudent(
+    Map<String, dynamic> student, {
+    required String verificationMethod,
+    required double? matchScore,
+  }) async {
+    final studentUuid =
+        (student['student_uuid'] ?? student['id'] ?? '').toString();
+    final eventUuid = const Uuid().v4();
+    final now = DateTime.now().toUtc();
+    final effectiveScore =
+        verificationMethod == 'Manual' ? null : matchScore;
+
+    try {
+      if (_sessionId == null) {
+        final sess = await RoomAttendanceApiService.startSession(
+          roomId: widget.room['id'] as int,
+          sessionType: _sessionType,
+        );
+        _sessionId = sess['session_id'] as int?;
+      }
+      final apiRes = await RoomAttendanceApiService.verifyStudent(
+        sessionId: _sessionId!,
+        eventUuid: eventUuid,
+        studentUuid: studentUuid,
+        verificationMethod: verificationMethod,
+        matchScore: effectiveScore,
+        verifiedAt: now,
+      );
+      final updatedSummary = await RoomAttendanceApiService.getSession(_sessionId!);
+
+      final status = (apiRes['attendance_status'] ?? '').toString();
+      final banner = (apiRes['display_banner'] ?? status).toString();
+      final stuInfo = apiRes['student'] as Map<String, dynamic>?;
+
+      if (mounted) {
+        setState(() {
+          _showManualFallback = false;
+          _summary = updatedSummary;
+          _bannerText = verificationMethod == 'Manual'
+              ? '$banner (MANUAL VERIFIED)'
+              : banner;
+          _bannerColor =
+              (status == 'PRESENT_CORRECT_ROOM' || status == 'MANUAL_VERIFIED')
+                  ? Colors.green
+                  : (status == 'PRESENT_MISMATCH' ||
+                          status == 'OUTSIDE_HOSTEL_FLAG'
+                      ? Colors.orange
+                      : Colors.blueGrey);
+          _lastStudentInfo = stuInfo ?? student;
+          _statusMessage = _bannerText!;
+        });
+      }
+    } catch (_) {
+      await RoomSyncService.instance.enqueueEvent({
+        'event_uuid': eventUuid,
+        'session_id': _sessionId,
+        'room_id': widget.room['id'],
+        'session_date': DateTime.now().toIso8601String().substring(0, 10),
+        'session_type': _sessionType,
+        'student_uuid': studentUuid,
+        'verification_method': verificationMethod,
+        'match_score': effectiveScore,
+        'verified_at': now.toIso8601String(),
+      });
+      final officialRoom = (student['room_number'] ?? '').toString();
+      final targetRoom = (widget.room['room_number'] ?? '').toString();
+      final isMatch = officialRoom == targetRoom;
+      if (mounted) {
+        setState(() {
+          _showManualFallback = false;
+          _bannerText = isMatch
+              ? 'PRESENT – CORRECT ROOM ($verificationMethod • OFFLINE QUEUED)'
+              : 'PRESENT – ROOM MISMATCH ($verificationMethod • OFFLINE QUEUED)';
+          _bannerColor = isMatch ? Colors.green : Colors.orange;
+          _lastStudentInfo = {
+            ...student,
+            'official_room': officialRoom,
+            'observed_room': targetRoom,
+          };
+          _statusMessage = 'Saved offline ($verificationMethod) for sync.';
+        });
+      }
+    }
+  }
+
+  Future<void> _openManualRoomVerifySheet() async {
+    final assignedUuids = _roomAssignedStudents
+        .map((s) => (s['student_uuid'] ?? '').toString())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    final cachedAll = SyncService.instance.cachedFaces
+        .where((s) => s.isActive)
+        .map((e) => e.toMap())
+        .toList();
+
+    final cachedByUuid = {
+      for (final c in SyncService.instance.cachedFaces) c.studentUuid: c,
+    };
+    final seenUuids = <String>{};
+    final combined = <Map<String, dynamic>>[];
+    for (final s in _roomAssignedStudents) {
+      final u = (s['student_uuid'] ?? '').toString();
+      if (u.isNotEmpty && seenUuids.add(u)) {
+        final c = cachedByUuid[u];
+        combined.add({
+          ...s,
+          '_isAssigned': true,
+          '_needsReenroll': c?.needsArcFaceReenrollment ?? false,
+        });
+      }
+    }
+    for (final s in cachedAll) {
+      final u = (s['student_uuid'] ?? '').toString();
+      if (u.isNotEmpty && seenUuids.add(u)) {
+        final c = cachedByUuid[u];
+        combined.add({
+          ...s,
+          '_isAssigned': assignedUuids.contains(u),
+          '_needsReenroll': c?.needsArcFaceReenrollment ?? false,
+        });
+      }
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) {
+        String q = '';
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final filtered = q.isEmpty
+                ? combined
+                : combined.where((s) {
+                    final n = (s['name'] ?? '').toString().toLowerCase();
+                    final r = (s['roll_number'] ?? s['rollNo'] ?? '')
+                        .toString()
+                        .toLowerCase();
+                    return n.contains(q.toLowerCase()) ||
+                        r.contains(q.toLowerCase());
+                  }).toList();
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.only(
+                  left: 16,
+                  right: 16,
+                  top: 16,
+                  bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
+                ),
+                child: SizedBox(
+                  height: MediaQuery.of(ctx).size.height * 0.68,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'Manual Room ${widget.room['room_number']} Verification',
+                        style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      const Text(
+                        'Room occupants are listed first. Recorded strictly as Manual.',
+                        style: TextStyle(fontSize: 12, color: Colors.black54),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        decoration: const InputDecoration(
+                          hintText: 'Search student name or roll number...',
+                          prefixIcon: Icon(Icons.search),
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (v) => setModalState(() => q = v.trim()),
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: filtered.isEmpty
+                            ? const Center(child: Text('No matching students.'))
+                            : ListView.builder(
+                                itemCount: filtered.length,
+                                itemBuilder: (_, idx) {
+                                  final st = filtered[idx];
+                                  final isAssigned = st['_isAssigned'] == true;
+                                  final needsReenroll = st['_needsReenroll'] == true;
+                                  return ListTile(
+                                    leading: CircleAvatar(
+                                      backgroundColor: isAssigned
+                                          ? Colors.green.shade100
+                                          : Colors.orange.shade100,
+                                      child: Icon(
+                                        Icons.person,
+                                        color: isAssigned
+                                            ? Colors.green.shade800
+                                            : Colors.orange.shade800,
+                                      ),
+                                    ),
+                                    title: Text((st['name'] ?? '').toString()),
+                                    subtitle: Text(
+                                      'Roll: ${st['roll_number'] ?? st['rollNo'] ?? ''} • Room: ${st['room_number'] ?? 'N/A'}${isAssigned ? ' (Assigned)' : ' (Visitor)'}${needsReenroll ? ' • Needs ArcFace' : ''}',
+                                    ),
+                                    trailing: ElevatedButton(
+                                      onPressed: () async {
+                                        Navigator.of(ctx).pop();
+                                        await _recordVerifiedStudent(
+                                          st,
+                                          verificationMethod: 'Manual',
+                                          matchScore: null,
+                                        );
+                                      },
+                                      child: const Text('Mark Manual'),
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _logUnknownIntruder() async {
+    final eventUuid = const Uuid().v4();
+    final now = DateTime.now().toUtc();
+    try {
+      if (_sessionId != null) {
+        await RoomAttendanceApiService.verifyStudent(
           sessionId: _sessionId!,
           eventUuid: eventUuid,
-          studentUuid: studentUuid,
-          verificationMethod: 'Face Recognition',
-          matchScore: matchRes.bestScore,
+          studentUuid: null,
+          verificationMethod: 'Unknown Rejected',
+          matchScore: _lastUnsureScore ?? 0.0,
           verifiedAt: now,
         );
-        final updatedSummary = await RoomAttendanceApiService.getSession(_sessionId!);
-
-        final status = (apiRes['attendance_status'] ?? '').toString();
-        final banner = (apiRes['display_banner'] ?? status).toString();
-        final stuInfo = apiRes['student'] as Map<String, dynamic>?;
-
-        if (mounted) {
-          setState(() {
-            _summary = updatedSummary;
-            _bannerText = banner;
-            _bannerColor = status == 'PRESENT_CORRECT_ROOM'
-                ? Colors.green
-                : (status == 'PRESENT_MISMATCH' || status == 'OUTSIDE_HOSTEL_FLAG' ? Colors.orange : Colors.blueGrey);
-            _lastStudentInfo = stuInfo ?? matched;
-            _statusMessage = banner;
-          });
-        }
-      } catch (_) {
-        // Offline fallback: store in isolated room_attendance_queue
+        _summary = await RoomAttendanceApiService.getSession(_sessionId!);
+      } else {
         await RoomSyncService.instance.enqueueEvent({
           'event_uuid': eventUuid,
           'session_id': _sessionId,
           'room_id': widget.room['id'],
           'session_date': DateTime.now().toIso8601String().substring(0, 10),
           'session_type': _sessionType,
-          'student_uuid': studentUuid,
-          'verification_method': 'Face Recognition',
-          'match_score': matchRes.bestScore,
+          'student_uuid': null,
+          'verification_method': 'Unknown Rejected',
+          'match_score': _lastUnsureScore ?? 0.0,
           'verified_at': now.toIso8601String(),
         });
-        final officialRoom = (matched['room_number'] ?? '').toString();
-        final targetRoom = (widget.room['room_number'] ?? '').toString();
-        final isMatch = officialRoom == targetRoom;
-        if (mounted) {
-          setState(() {
-            _bannerText = isMatch
-                ? 'PRESENT – CORRECT ROOM (OFFLINE QUEUED)'
-                : 'PRESENT – ROOM MISMATCH (OFFLINE QUEUED)';
-            _bannerColor = isMatch ? Colors.green : Colors.orange;
-            _lastStudentInfo = {
-              ...matched,
-              'official_room': officialRoom,
-              'observed_room': targetRoom,
-            };
-            _statusMessage = 'Saved offline for sync.';
-          });
-        }
+      }
+      if (mounted) {
+        setState(() {
+          _showManualFallback = false;
+          _bannerText = 'LOGGED AS UNKNOWN PERSON';
+          _bannerColor = Colors.red;
+          _statusMessage = 'Unknown intruder alert recorded.';
+        });
       }
     } catch (e) {
-      if (mounted) setState(() => _statusMessage = 'Scan error: $e');
-    } finally {
-      if (mounted) setState(() => _isScanning = false);
+      if (mounted) setState(() => _statusMessage = 'Failed logging unknown: $e');
     }
   }
 
@@ -390,6 +764,35 @@ class _RoomAttendanceScanScreenState extends State<RoomAttendanceScanScreen> {
                     ),
                   Text(_statusMessage, style: const TextStyle(fontWeight: FontWeight.w600)),
                   const SizedBox(height: 10),
+                  if (_showManualFallback) ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF0F766E),
+                              foregroundColor: Colors.white,
+                            ),
+                            onPressed: _isScanning ? null : _openManualRoomVerifySheet,
+                            icon: const Icon(Icons.edit_note),
+                            label: const Text('Manual Verify'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.red.shade700,
+                            ),
+                            onPressed: _isScanning ? null : _logUnknownIntruder,
+                            icon: const Icon(Icons.person_off),
+                            label: const Text('Log Unknown'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                  ],
                   if (_summary != null)
                     Text(
                       'Assigned: ${_summary!['total_assigned']} • Present: ${_summary!['verified_present']} • Visitors: ${_summary!['visitors_from_other_rooms']} • Unknown: ${_summary!['unknown_rejected_scans']}',

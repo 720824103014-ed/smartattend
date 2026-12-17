@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:camera/camera.dart';
 import 'package:face_detection_tflite/face_detection_tflite.dart' as face_tflite;
 import 'package:file_picker/file_picker.dart';
@@ -6,6 +8,7 @@ import 'package:uuid/uuid.dart';
 
 import '../face_embedding_service.dart';
 import '../services/api_service.dart';
+import '../tools/face_dataset_evaluator.dart';
 import 'admin_room_attendance_view.dart';
 import 'login_screen.dart';
 
@@ -18,6 +21,7 @@ class AdminDashboardScreen extends StatefulWidget {
 
 class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   int _selectedNavIndex = 0;
+  bool _filterFaceReenrollmentOnOpen = false;
   bool _isLoading = true;
   String? _errorMessage;
 
@@ -222,7 +226,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       case 2:
         return _StudentManagementDesktopView(campuses: _campuses, hostels: _hostels);
       case 3:
-        return _FaceRegistrationDesktopView(campuses: _campuses, hostels: _hostels);
+        return _FaceRegistrationDesktopView(
+          campuses: _campuses,
+          hostels: _hostels,
+          initialOnlyNeedsReenrollment: _filterFaceReenrollmentOnOpen,
+        );
       case 4:
         return _AttendanceRecordsDesktopView(campuses: _campuses, hostels: _hostels);
       case 5:
@@ -283,6 +291,43 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           const SizedBox(height: 24),
 
           // Enrolled Students Overview
+          if ((_summary['needs_reenrollment_students'] as int? ?? 0) > 0) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: BoxDecoration(
+                color: Colors.amber.shade50,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.orange.shade300),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.warning_amber_rounded, color: Colors.orange.shade900),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      '${_summary['needs_reenrollment_students']} active student(s) need ArcFace 128-d re-enrolment '
+                      '(${_summary['legacy_only_students'] ?? 0} legacy 192-d only — face recognition skips them until re-enrolled; use Manual verification meanwhile).',
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.orange.shade800,
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.face_retouching_natural, size: 18),
+                    label: const Text('Open Re-enrolment Queue'),
+                    onPressed: () => setState(() {
+                      _filterFaceReenrollmentOnOpen = true;
+                      _selectedNavIndex = 3;
+                    }),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+          ],
           Row(
             children: [
               _metricCard('Total Students', '${_summary['total_students'] ?? 0}', Icons.groups, const Color(0xFF3B82F6)),
@@ -542,6 +587,71 @@ class _EnrollmentDesktopViewState extends State<_EnrollmentDesktopView> {
     }
   }
 
+  Future<bool> _confirmDuplicateFaceWarning(
+    BuildContext context,
+    List<dynamic> matches,
+  ) async {
+    final result = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.warning_amber_rounded, color: Colors.orange.shade800),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('Similar Face Already Enrolled')),
+          ],
+        ),
+        content: SizedBox(
+          width: 440,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'The captured face closely matches existing student(s). '
+                'Registering a duplicate face can cause false matches during attendance.',
+              ),
+              const SizedBox(height: 12),
+              ...matches.take(3).map((m) {
+                final item = Map<String, dynamic>.from(m as Map);
+                final sim = ((item['similarity'] as num?)?.toDouble() ?? 0.0) * 100;
+                return Card(
+                  color: Colors.orange.shade50,
+                  child: ListTile(
+                    dense: true,
+                    title: Text(
+                      '${item['name']} (${item['roll_number']})',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    subtitle: Text(
+                      'ID: ${item['student_id'] ?? 'N/A'} • Hostel ${item['hostel_code'] ?? ''} • Similarity: ${sim.toStringAsFixed(1)}%',
+                    ),
+                  ),
+                );
+              }),
+            ],
+          ),
+        ),
+        actions: [
+          OutlinedButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel & Re-capture'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.orange.shade800,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Proceed Anyway'),
+          ),
+        ],
+      ),
+    );
+    return result == true;
+  }
+
   Future<void> _captureAndRegister() async {
     if (!_formKey.currentState!.validate()) return;
     if (_isSaving) return;
@@ -555,7 +665,7 @@ class _EnrollmentDesktopViewState extends State<_EnrollmentDesktopView> {
 
     setState(() {
       _isSaving = true;
-      _cameraStatus = 'Capturing face template...';
+      _cameraStatus = 'Capturing quality-checked ArcFace templates...';
     });
 
     FaceEmbeddingService? embeddingService;
@@ -574,6 +684,24 @@ class _EnrollmentDesktopViewState extends State<_EnrollmentDesktopView> {
           if (mounted) setState(() => _cameraStatus = msg);
         },
       );
+
+      // Warn before creating student if face closely matches an existing student
+      if (mounted) setState(() => _cameraStatus = 'Checking for duplicate enrolled faces...');
+      final dupCheck = await ApiService.checkFaceDuplicate(templates: templates);
+      final matches = (dupCheck['matches'] as List?) ?? [];
+      if (dupCheck['has_match'] == true && matches.isNotEmpty) {
+        if (!mounted) return;
+        final proceed = await _confirmDuplicateFaceWarning(context, matches);
+        if (!proceed) {
+          if (mounted) {
+            setState(() {
+              _isSaving = false;
+              _cameraStatus = 'Cancelled due to similar existing face.';
+            });
+          }
+          return;
+        }
+      }
 
       final studentUuid = const Uuid().v4();
       final yearNum = int.tryParse(_selectedYear.replaceAll(RegExp(r'[^0-9]'), '')) ?? 1;
@@ -840,6 +968,7 @@ class _StudentManagementDesktopView extends StatefulWidget {
 class _StudentManagementDesktopViewState extends State<_StudentManagementDesktopView> {
   List<Map<String, dynamic>> _students = [];
   bool _isLoading = true;
+  String? _loadError;
   String _searchQuery = '';
   int? _filterCampusId;
   int? _filterHostelId;
@@ -851,15 +980,22 @@ class _StudentManagementDesktopViewState extends State<_StudentManagementDesktop
   }
 
   Future<void> _fetchStudents() async {
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _loadError = null;
+    });
     try {
-      final list = await ApiService.getStudents(
+      final list = await ApiService.getAllStudentsPaged(
         search: _searchQuery.isNotEmpty ? _searchQuery : null,
         campusId: _filterCampusId,
         hostelId: _filterHostelId,
       );
       if (mounted) setState(() => _students = list);
-    } catch (_) {}
+    } catch (e) {
+      if (mounted) {
+        setState(() => _loadError = e.toString().replaceFirst('Exception: ', ''));
+      }
+    }
     if (mounted) setState(() => _isLoading = false);
   }
 
@@ -1156,9 +1292,29 @@ class _StudentManagementDesktopViewState extends State<_StudentManagementDesktop
               ),
               child: _isLoading
                   ? const Center(child: CircularProgressIndicator())
-                  : _students.isEmpty
-                      ? const Center(child: Text('No students found.'))
-                      : ListView.separated(
+                  : _loadError != null
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.error_outline, color: Colors.red, size: 40),
+                                const SizedBox(height: 10),
+                                Text(_loadError!, textAlign: TextAlign.center, style: const TextStyle(color: Colors.red)),
+                                const SizedBox(height: 12),
+                                ElevatedButton.icon(
+                                  onPressed: _fetchStudents,
+                                  icon: const Icon(Icons.refresh),
+                                  label: const Text('Retry'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : _students.isEmpty
+                          ? const Center(child: Text('No students found.'))
+                          : ListView.separated(
                           itemCount: _students.length,
                           separatorBuilder: (context, index) => const Divider(height: 1, color: Color(0xFFF1F5F9)),
                           itemBuilder: (context, index) {
@@ -1230,8 +1386,13 @@ class _StudentManagementDesktopViewState extends State<_StudentManagementDesktop
 class _FaceRegistrationDesktopView extends StatefulWidget {
   final List<Map<String, dynamic>> campuses;
   final List<Map<String, dynamic>> hostels;
+  final bool initialOnlyNeedsReenrollment;
 
-  const _FaceRegistrationDesktopView({required this.campuses, required this.hostels});
+  const _FaceRegistrationDesktopView({
+    required this.campuses,
+    required this.hostels,
+    this.initialOnlyNeedsReenrollment = false,
+  });
 
   @override
   State<_FaceRegistrationDesktopView> createState() => _FaceRegistrationDesktopViewState();
@@ -1252,10 +1413,14 @@ class _FaceRegistrationDesktopViewState extends State<_FaceRegistrationDesktopVi
   String _filterCampus = 'ALL';
   String _filterDept = 'ALL';
   String _filterYear = 'ALL';
+  bool _onlyNeedsReenrollment = false;
+  Map<String, dynamic>? _reenrollmentSummary;
+  String? _loadError;
 
   @override
   void initState() {
     super.initState();
+    _onlyNeedsReenrollment = widget.initialOnlyNeedsReenrollment;
     _loadStudents();
     _initCamera();
   }
@@ -1289,6 +1454,11 @@ class _FaceRegistrationDesktopViewState extends State<_FaceRegistrationDesktopVi
   List<Map<String, dynamic>> get _filteredStudents {
     final q = _searchQuery.trim().toLowerCase();
     return _students.where((st) {
+      if (_onlyNeedsReenrollment) {
+        final needs = st['needs_arcface_reenrollment'] == true ||
+            (st['has_arcface_template'] != true && st['has_face_template'] != true);
+        if (!needs) return false;
+      }
       if (_filterCampus != 'ALL') {
         final campus = (st['campus_code'] ?? st['college'] ?? '').toString();
         if (campus != _filterCampus) return false;
@@ -1315,9 +1485,23 @@ class _FaceRegistrationDesktopViewState extends State<_FaceRegistrationDesktopVi
 
   Future<void> _loadStudents() async {
     try {
-      final list = await ApiService.getStudents();
-      if (mounted) setState(() => _students = list);
-    } catch (_) {}
+      final list = await ApiService.getAllStudentsPaged();
+      Map<String, dynamic>? reenroll;
+      try {
+        reenroll = await ApiService.getStudentsNeedingReenrollment();
+      } catch (_) {}
+      if (mounted) {
+        setState(() {
+          _students = list;
+          _reenrollmentSummary = reenroll;
+          _loadError = null;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _loadError = e.toString().replaceFirst('Exception: ', ''));
+      }
+    }
   }
 
   Future<void> _initCamera() async {
@@ -1364,7 +1548,13 @@ class _FaceRegistrationDesktopViewState extends State<_FaceRegistrationDesktopVi
   }
 
   Future<void> _captureFace() async {
-    if (_selectedStudent == null || _faceCount != 1 || _cameraController == null) return;
+    if (_isCapturing ||
+        _selectedStudent == null ||
+        _faceCount != 1 ||
+        _cameraController == null ||
+        _faceDetector == null) {
+      return;
+    }
     setState(() {
       _isCapturing = true;
       _status = 'Generating MobileFaceNet embedding...';
@@ -1386,21 +1576,8 @@ class _FaceRegistrationDesktopViewState extends State<_FaceRegistrationDesktopVi
         },
       );
 
-      final uuid = _selectedStudent!['student_uuid'];
-      await ApiService.saveFaceTemplatesBatch(
-        studentUuid: uuid,
-        templates: templates,
-      );
-
-      if (!mounted) return;
-      _selectedStudent!['has_face_template'] = true;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('${templates.length} ArcFace templates registered for ${_selectedStudent!['name']}!'),
-          backgroundColor: Colors.green,
-        ),
-      );
-      setState(() => _status = '${templates.length} ArcFace templates registered successfully!');
+      final uuid = _selectedStudent!['student_uuid']?.toString() ?? '';
+      await _verifyDuplicatesAndSaveTemplates(uuid: uuid, templates: templates);
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red));
     } finally {
@@ -1414,6 +1591,151 @@ class _FaceRegistrationDesktopViewState extends State<_FaceRegistrationDesktopVi
     }
   }
 
+  Future<void> _verifyDuplicatesAndSaveTemplates({
+    required String uuid,
+    required List<List<double>> templates,
+  }) async {
+    if (mounted) setState(() => _status = 'Checking for similar faces in database...');
+    final dupCheck = await ApiService.checkFaceDuplicate(
+      templates: templates,
+      excludeStudentUuid: uuid,
+    );
+    final matches = (dupCheck['matches'] as List?) ?? [];
+    if (dupCheck['has_match'] == true && matches.isNotEmpty) {
+      if (!mounted) return;
+      final item = Map<String, dynamic>.from(matches.first as Map);
+      final sim = ((item['similarity'] as num?)?.toDouble() ?? 0.0) * 100;
+      final proceed = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Similar Face Found on Another Student'),
+          content: Text(
+            'Captured face closely matches ${item['name']} (${item['roll_number']}, '
+            'Similarity ${sim.toStringAsFixed(1)}%). Saving anyway may cause recognition mix-ups.',
+          ),
+          actions: [
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Save Anyway'),
+            ),
+          ],
+        ),
+      );
+      if (proceed != true) {
+        if (mounted) setState(() => _status = 'Cancelled duplicate face update.');
+        return;
+      }
+    }
+
+    await ApiService.saveFaceTemplatesBatch(
+      studentUuid: uuid,
+      templates: templates,
+    );
+
+    if (!mounted) return;
+    _selectedStudent!['has_face_template'] = true;
+    _selectedStudent!['has_arcface_template'] = true;
+    _selectedStudent!['needs_arcface_reenrollment'] = false;
+    await _loadStudents();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('${templates.length} ArcFace templates registered for ${_selectedStudent!['name']}!'),
+        backgroundColor: Colors.green,
+      ),
+    );
+    setState(() => _status = '${templates.length} ArcFace templates registered successfully!');
+  }
+
+  Future<void> _enrollFromPhotoFiles() async {
+    if (_selectedStudent == null || _isCapturing) return;
+    final picked = await FilePicker.pickFiles(
+      type: FileType.image,
+      dialogTitle: 'Select a consented clear photo for ${_selectedStudent!['name']}',
+    );
+    if (picked.isEmpty) return;
+
+    setState(() {
+      _isCapturing = true;
+      _status = 'Validating selected photo files with ArcFace pipeline...';
+    });
+
+    FaceEmbeddingService? embeddingService;
+    face_tflite.FaceDetector? activeDetector = _faceDetector;
+    bool ownsDetector = false;
+    try {
+      embeddingService = FaceEmbeddingService();
+      await embeddingService.loadArcFaceModel();
+      if (activeDetector == null || !activeDetector.isReady) {
+        activeDetector = await face_tflite.FaceDetector.create(
+          model: face_tflite.FaceDetectionModel.frontCamera,
+          minFaceSize: 0.12,
+        );
+        ownsDetector = true;
+      }
+
+      final collected = <List<double>>[];
+      String lastReason = 'No usable face found in selected photos.';
+      for (final file in picked.take(5)) {
+        if (file.path == null) continue;
+        final rawBytes = await File(file.path!).readAsBytes();
+        if (rawBytes.isEmpty) {
+          FacePreprocessor.logCaptureDiagnostics(
+            stage: 'adminPhotoEnrolment',
+            filePath: file.path,
+            bytes: rawBytes,
+            note: 'empty-file',
+          );
+          lastReason = '${file.name} is empty.';
+          continue;
+        }
+        final canonical = FacePreprocessor.canonicalizeImageBytes(
+          rawBytes,
+          sourceLabel: 'adminPhotoEnrolment',
+          filePath: file.path,
+        );
+        if (canonical == null || canonical.canonicalBytes.isEmpty) {
+          lastReason = 'Unable to decode ${file.name}.';
+          continue;
+        }
+        final extraction = await embeddingService.processCanonicalFrame(
+          canonical,
+          detector: activeDetector,
+          checkSingleFrameSpoof: false,
+          sourceLabel: 'adminPhotoEnrolment',
+        );
+        if (!extraction.ok || extraction.frame == null) {
+          lastReason = '${file.name}: ${extraction.failureReason ?? 'Quality check failed'}';
+          continue;
+        }
+        collected.add(extraction.frame!.embedding);
+      }
+
+      if (collected.isEmpty) {
+        throw Exception(lastReason);
+      }
+
+      final uuid = _selectedStudent!['student_uuid']?.toString() ?? '';
+      await _verifyDuplicatesAndSaveTemplates(uuid: uuid, templates: collected);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _status = 'Photo enrolment failed: $e');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Photo enrolment failed: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      embeddingService?.close();
+      if (ownsDetector) activeDetector?.dispose();
+      if (mounted) setState(() => _isCapturing = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Padding(
@@ -1423,8 +1745,38 @@ class _FaceRegistrationDesktopViewState extends State<_FaceRegistrationDesktopVi
         children: [
           const Text('Face Template Registration & Update', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
           const SizedBox(height: 4),
-          const Text('Re-capture or enroll face biometrics for existing students.', style: TextStyle(color: Color(0xFF64748B))),
-          const SizedBox(height: 20),
+          const Text('Enroll or re-enroll students using quality-checked ArcFace 128-d templates (legacy 192-d records are preserved).', style: TextStyle(color: Color(0xFF64748B))),
+          if (_reenrollmentSummary != null && (_reenrollmentSummary!['needs_reenrollment_count'] as int? ?? 0) > 0) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: Colors.amber.shade50,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.orange.shade300),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.warning_amber_rounded, color: Colors.orange.shade900),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      '${_reenrollmentSummary!['needs_reenrollment_count']} active students need ArcFace re-enrolment '
+                      '(${_reenrollmentSummary!['legacy_only_count']} legacy 192-d only, '
+                      '${_reenrollmentSummary!['no_template_count']} no face template).',
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                    ),
+                  ),
+                  FilterChip(
+                    label: const Text('Show Needs Re-enrol'),
+                    selected: _onlyNeedsReenrollment,
+                    onSelected: (v) => setState(() => _onlyNeedsReenrollment = v),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
           Expanded(
             child: Row(
               children: [
@@ -1529,37 +1881,65 @@ class _FaceRegistrationDesktopViewState extends State<_FaceRegistrationDesktopVi
                             ),
                           ],
                         ),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: FilterChip(
+                            label: const Text('Needs ArcFace Re-enrolment Only'),
+                            selected: _onlyNeedsReenrollment,
+                            onSelected: (v) => setState(() => _onlyNeedsReenrollment = v),
+                          ),
+                        ),
                         const SizedBox(height: 10),
                         Expanded(
-                          child: _filteredStudents.isEmpty
+                          child: _loadError != null
+                              ? Center(
+                                  child: Text(
+                                    'Failed to load students: $_loadError',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(color: Colors.red),
+                                  ),
+                                )
+                              : _filteredStudents.isEmpty
                               ? const Center(child: Text('No students match the search/filters.', style: TextStyle(color: Color(0xFF64748B))))
                               : ListView.builder(
                             itemCount: _filteredStudents.length,
                             itemBuilder: (_, i) {
                               final st = _filteredStudents[i];
                               final isSel = _selectedStudent?['student_uuid'] == st['student_uuid'];
-                              final hasFace = st['has_face_template'] == true;
+                              final hasArcFace = st['has_arcface_template'] == true ||
+                                  (st['has_face_template'] == true && st['needs_arcface_reenrollment'] != true);
+                              final hasLegacy = st['has_legacy_template'] == true;
                               final campus = (st['campus_code'] ?? st['college'] ?? '').toString();
                               final dept = (st['department'] ?? '').toString();
                               final yr = (st['academic_year'] ?? (st['year'] != null ? 'Year ${st['year']}' : '')).toString();
+                              final badgeText = hasArcFace
+                                  ? 'ArcFace Ready'
+                                  : (hasLegacy ? 'Re-enrol (192-d)' : 'Needs Face');
+                              final badgeBg = hasArcFace
+                                  ? Colors.green.shade50
+                                  : (hasLegacy ? Colors.amber.shade50 : Colors.orange.shade50);
+                              final badgeFg = hasArcFace
+                                  ? Colors.green.shade800
+                                  : (hasLegacy ? Colors.amber.shade900 : Colors.orange.shade900);
                               return ListTile(
                                 selected: isSel,
                                 selectedTileColor: Colors.blue.shade50,
                                 leading: CircleAvatar(
-                                  backgroundColor: hasFace ? Colors.green.shade100 : Colors.orange.shade100,
-                                  child: Icon(hasFace ? Icons.face : Icons.person_outline, color: hasFace ? Colors.green.shade800 : Colors.orange.shade800),
+                                  backgroundColor: hasArcFace ? Colors.green.shade100 : Colors.orange.shade100,
+                                  child: Icon(hasArcFace ? Icons.face : Icons.person_outline, color: hasArcFace ? Colors.green.shade800 : Colors.orange.shade800),
                                 ),
                                 title: Text(st['name'] ?? ''),
                                 subtitle: Text('${(st['student_id'] ?? '').toString().isNotEmpty ? '${st['student_id']} • ' : ''}Roll: ${st['roll_number']} • $campus • $dept • $yr • Hostel ${st['hostel_code']}${(st['room_number'] ?? '').toString().isNotEmpty ? ' • Room ${st['room_number']}' : ''}'),
                                 trailing: Container(
                                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                                   decoration: BoxDecoration(
-                                    color: hasFace ? Colors.green.shade50 : Colors.orange.shade50,
+                                    color: badgeBg,
                                     borderRadius: BorderRadius.circular(6),
                                   ),
                                   child: Text(
-                                    hasFace ? 'Face Ready' : 'Needs Face',
-                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: hasFace ? Colors.green.shade800 : Colors.orange.shade900),
+                                    badgeText,
+                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: badgeFg),
                                   ),
                                 ),
                                 onTap: () => setState(() => _selectedStudent = st),
@@ -1593,15 +1973,31 @@ class _FaceRegistrationDesktopViewState extends State<_FaceRegistrationDesktopVi
                         const SizedBox(height: 16),
                         Text(_status, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
                         const SizedBox(height: 16),
-                        SizedBox(
-                          width: double.infinity,
-                          height: 48,
-                          child: ElevatedButton.icon(
-                            icon: const Icon(Icons.camera),
-                            label: Text(_isCapturing ? 'Processing...' : 'Capture & Update Template'),
-                            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF2563EB), foregroundColor: Colors.white),
-                            onPressed: (_selectedStudent == null || _faceCount != 1 || _isCapturing) ? null : _captureFace,
-                          ),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: SizedBox(
+                                height: 48,
+                                child: ElevatedButton.icon(
+                                  icon: const Icon(Icons.camera),
+                                  label: Text(_isCapturing ? 'Processing...' : 'Capture Live (5 Frames)'),
+                                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF2563EB), foregroundColor: Colors.white),
+                                  onPressed: (_selectedStudent == null || _faceCount != 1 || _isCapturing) ? null : _captureFace,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: SizedBox(
+                                height: 48,
+                                child: OutlinedButton.icon(
+                                  icon: const Icon(Icons.upload_file),
+                                  label: const Text('Upload Consented Photo(s)'),
+                                  onPressed: (_selectedStudent == null || _isCapturing) ? null : _enrollFromPhotoFiles,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -2453,14 +2849,157 @@ class _AuditLogsDesktopViewState extends State<_AuditLogsDesktopView> {
 // =========================================================================
 // MODULE 15: SETTINGS & SYSTEM CONFIGURATION
 // =========================================================================
-class _SettingsDesktopView extends StatelessWidget {
+class _SettingsDesktopView extends StatefulWidget {
   final List<Map<String, dynamic>> campuses;
   final List<Map<String, dynamic>> hostels;
 
   const _SettingsDesktopView({required this.campuses, required this.hostels});
 
   @override
+  State<_SettingsDesktopView> createState() => _SettingsDesktopViewState();
+}
+
+class _SettingsDesktopViewState extends State<_SettingsDesktopView> {
+  Map<String, dynamic>? _biometricConfig;
+  bool _loadingConfig = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBiometricConfig();
+  }
+
+  Future<void> _loadBiometricConfig() async {
+    try {
+      final cfg = await ApiService.getBiometricConfig();
+      if (mounted) {
+        setState(() {
+          _biometricConfig = cfg;
+          _loadingConfig = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loadingConfig = false);
+    }
+  }
+
+  Future<void> _applyEvaluatedThresholds(EvaluationReport report) async {
+    final rec = report.recommended;
+    final verified = rec.verifiedThreshold;
+    final single = verified + 0.04 > 0.95 ? 0.95 : verified + 0.04;
+    final ambiguous = verified - 0.14 < 0.30 ? 0.30 : verified - 0.14;
+    final notes =
+        'Calibrated on ${report.genuineProbeCount} genuine + ${report.impostorProbeCount} impostor probes: '
+        'FAR=${(rec.falseAcceptRate * 100).toStringAsFixed(2)}%, '
+        'FRR=${(rec.falseRejectRate * 100).toStringAsFixed(2)}%';
+
+    final updated = await ApiService.updateBiometricConfig({
+      'verified_threshold': verified,
+      'single_candidate_threshold': single,
+      'ambiguous_floor': ambiguous,
+      'min_margin': rec.minMargin,
+      'required_consecutive_frames':
+          (_biometricConfig?['required_consecutive_frames'] as num?)?.toInt() ?? 3,
+      'min_sharpness_laplacian_var':
+          (_biometricConfig?['min_sharpness_laplacian_var'] as num?)?.toDouble() ?? 18.0,
+      'min_temporal_mad':
+          (_biometricConfig?['min_temporal_mad'] as num?)?.toDouble() ?? 0.70,
+      'max_glare_fraction':
+          (_biometricConfig?['max_glare_fraction'] as num?)?.toDouble() ?? 0.18,
+      'max_moire_ratio':
+          (_biometricConfig?['max_moire_ratio'] as num?)?.toDouble() ?? 1.85,
+      'calibrated_on_dataset': true,
+      'calibration_notes': notes,
+    });
+    if (!mounted) return;
+    setState(() => _biometricConfig = updated);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Calibrated thresholds saved & will sync to all warden devices.'),
+        backgroundColor: Colors.green,
+      ),
+    );
+  }
+
+  Future<void> _runThresholdEvaluationDialog(BuildContext context) async {
+    // ignore: deprecated_member_use
+    final folder = await FilePicker.getDirectoryPath(
+      dialogTitle: 'Select Consented Dataset Folder (contains enrolled/ & probes/)',
+    );
+    if (folder == null || !context.mounted) return;
+
+    final embeddingService = FaceEmbeddingService();
+    final detector = await face_tflite.FaceDetector.create(
+      model: face_tflite.FaceDetectionModel.frontCamera,
+      minFaceSize: 0.12,
+    );
+    try {
+      final report = await FaceDatasetEvaluator.evaluateDirectory(
+        datasetDir: Directory(folder),
+        embeddingService: embeddingService,
+        detector: detector,
+      );
+      if (!context.mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Dataset Threshold Evaluation'),
+          content: SizedBox(
+            width: 600,
+            child: SingleChildScrollView(
+              child: SelectableText(
+                report.formatSummary(),
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Close'),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF16A34A),
+                foregroundColor: Colors.white,
+              ),
+              icon: const Icon(Icons.check),
+              label: const Text('Apply Recommended Thresholds'),
+              onPressed: () async {
+                Navigator.of(ctx).pop();
+                await _applyEvaluatedThresholds(report);
+              },
+            ),
+          ],
+        ),
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Evaluation failed: $e'), backgroundColor: Colors.red),
+      );
+    } finally {
+      detector.dispose();
+      embeddingService.close();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final cfg = _biometricConfig;
+    final calibrated = cfg?['calibrated_on_dataset'] == true;
+    final thText = cfg != null
+        ? '${calibrated ? "Calibrated" : "Provisional"} • '
+          'Verified >= ${cfg['verified_threshold']}, '
+          'Single >= ${cfg['single_candidate_threshold']}, '
+          'Margin >= ${cfg['min_margin']}, '
+          'Frames = ${cfg['required_consecutive_frames']}, '
+          'Blur >= ${cfg['min_sharpness_laplacian_var']}'
+          '${cfg['calibration_notes'] != null ? "\n${cfg['calibration_notes']}" : ""}'
+        : (_loadingConfig
+            ? 'Loading server biometric settings...'
+            : 'Provisional strict threshold 0.83 (0.87 single-gallery), margin >= 0.10, 3 consecutive frames.');
+
     return SingleChildScrollView(
       padding: const EdgeInsets.all(28),
       child: Column(
@@ -2487,12 +3026,26 @@ class _SettingsDesktopView extends StatelessWidget {
                 const ListTile(
                   leading: Icon(Icons.model_training),
                   title: Text('Model Architecture'),
-                  subtitle: Text('MobileFaceNet (TFLite) • 192-dimensional L2-normalized embeddings'),
+                  subtitle: Text('ArcFace-MobileFaceNet-v1 (TFLite) • 128-dimensional L2-normalized embeddings (identical Windows/Android preprocessing)'),
+                ),
+                ListTile(
+                  leading: Icon(
+                    calibrated ? Icons.verified : Icons.tune,
+                    color: calibrated ? Colors.green.shade700 : Colors.orange.shade800,
+                  ),
+                  title: const Text('Active Recognition & Quality Thresholds (Synced to Devices)'),
+                  subtitle: Text(thText),
                 ),
                 const ListTile(
-                  leading: Icon(Icons.tune),
-                  title: Text('Cosine Recognition Threshold'),
-                  subtitle: Text('0.65 (Configured for high precision & anti-spoofing)'),
+                  leading: Icon(Icons.verified_user_outlined),
+                  title: Text('RGB Liveness Limits'),
+                  subtitle: Text(LivenessChecker.limitsExplanation),
+                ),
+                const SizedBox(height: 12),
+                ElevatedButton.icon(
+                  icon: const Icon(Icons.assessment_outlined),
+                  label: const Text('Run Threshold Evaluation on Consented Photo Folder'),
+                  onPressed: () => _runThresholdEvaluationDialog(context),
                 ),
                 const Divider(),
                 const Text('Institutional Setup', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
@@ -2500,12 +3053,12 @@ class _SettingsDesktopView extends StatelessWidget {
                 ListTile(
                   leading: const Icon(Icons.school),
                   title: const Text('Campuses Managed'),
-                  subtitle: Text(campuses.map((c) => c['campus_code']).join(', ')),
+                  subtitle: Text(widget.campuses.map((c) => c['campus_code']).join(', ')),
                 ),
                 ListTile(
                   leading: const Icon(Icons.apartment),
                   title: const Text('Common Shared Hostels'),
-                  subtitle: Text(hostels.map((h) => h['hostel_name']).join(', ')),
+                  subtitle: Text(widget.hostels.map((h) => h['hostel_name']).join(', ')),
                 ),
               ],
             ),
@@ -2516,8 +3069,9 @@ class _SettingsDesktopView extends StatelessWidget {
   }
 }
 
-/// Captures [targetCount] quality-approved ArcFace 128-d embeddings in a single
-/// enrollment session (Phase 4 multi-template enrollment).
+/// Captures [targetCount] quality-verified ArcFace 128-d embeddings using
+/// identical canonical preprocessing, blur/dark/tilt/tiny/occlusion checks,
+/// burst liveness, and intra-session consistency checks.
 Future<List<List<double>>> _captureArcFaceTemplateBatch({
   required CameraController cameraController,
   required face_tflite.FaceDetector detector,
@@ -2527,31 +3081,100 @@ Future<List<List<double>>> _captureArcFaceTemplateBatch({
 }) async {
   await embeddingService.loadArcFaceModel();
   final collected = <List<double>>[];
-  final maxAttempts = targetCount + 4;
+  final livenessFeatures = <FrameLivenessFeatures>[];
+  final maxAttempts = targetCount + 6;
+  const int maxDecodeRetries = 4;
+  int decodeErrors = 0;
+  String lastFailure = 'Keep one unobstructed face centered and well-lit.';
 
-  for (int attempt = 1; attempt <= maxAttempts && collected.length < targetCount; attempt++) {
-    onStatus('Capturing ArcFace template ${collected.length + 1}/$targetCount...');
+  for (int attempt = 1;
+      attempt <= maxAttempts && collected.length < targetCount;
+      attempt++) {
+    if (!cameraController.value.isInitialized ||
+        cameraController.value.isTakingPicture) {
+      await Future.delayed(const Duration(milliseconds: 120));
+      continue;
+    }
+    onStatus(
+      'Capturing ArcFace template ${collected.length + 1}/$targetCount '
+      '(keep straight, blink/move slightly)...',
+    );
     final photo = await cameraController.takePicture();
     final bytes = await photo.readAsBytes();
-    final faces = await detector.detectFacesFromBytes(
+    if (bytes.isEmpty) {
+      FacePreprocessor.logCaptureDiagnostics(
+        stage: 'adminEnrolmentCapture',
+        filePath: photo.path,
+        bytes: bytes,
+        note: 'empty-captured-photo',
+      );
+      decodeErrors++;
+      lastFailure = 'Camera frame was empty — retrying ($decodeErrors/$maxDecodeRetries)...';
+      onStatus(lastFailure);
+      if (decodeErrors >= maxDecodeRetries) {
+        throw Exception('Camera produced empty frames after $decodeErrors retries.');
+      }
+      await Future.delayed(const Duration(milliseconds: 220));
+      continue;
+    }
+    final canonical = FacePreprocessor.canonicalizeImageBytes(
       bytes,
-      mode: face_tflite.FaceDetectionMode.standard,
+      sourceLabel: 'adminEnrolmentCapture',
+      filePath: photo.path,
     );
-    if (faces.length != 1) {
+    if (canonical == null || canonical.canonicalBytes.isEmpty) {
+      decodeErrors++;
+      lastFailure =
+          'Unable to decode camera frame — retrying ($decodeErrors/$maxDecodeRetries)...';
+      onStatus(lastFailure);
+      if (decodeErrors >= maxDecodeRetries) {
+        throw Exception('Camera frame could not be decoded after $decodeErrors retries.');
+      }
+      await Future.delayed(const Duration(milliseconds: 220));
       continue;
     }
-    final face = faces.first;
-    if (face.landmarks.leftEye == null || face.landmarks.rightEye == null) {
-      continue;
-    }
-    final emb = await embeddingService.getArcFaceEmbedding(
-      photo.path,
-      face: face,
+
+    final extraction = await embeddingService.processCanonicalFrame(
+      canonical,
       detector: detector,
+      sourceLabel: 'adminEnrolmentCapture',
     );
-    if (emb != null && emb.length == FaceEmbeddingService.arcFaceEmbeddingSize) {
-      collected.add(emb);
+    if (extraction.isDecodeError) {
+      decodeErrors++;
+      lastFailure =
+          'Camera frame could not be read — retrying ($decodeErrors/$maxDecodeRetries)...';
+      onStatus(lastFailure);
+      if (decodeErrors >= maxDecodeRetries) {
+        throw Exception('Camera frame could not be decoded after $decodeErrors retries.');
+      }
+      await Future.delayed(const Duration(milliseconds: 220));
+      continue;
     }
+    decodeErrors = 0;
+    if (!extraction.ok || extraction.frame == null) {
+      lastFailure = extraction.failureReason ?? 'Face quality check failed.';
+      onStatus(lastFailure);
+      await Future.delayed(const Duration(milliseconds: 220));
+      continue;
+    }
+
+    final frame = extraction.frame!;
+    // Reject outlier frames that diverge too far from earlier frames in same capture session
+    if (collected.isNotEmpty) {
+      final minSim = collected
+          .map((prev) => embeddingService.cosineSimilarity(prev, frame.embedding))
+          .reduce((a, b) => a < b ? a : b);
+      if (minSim < FaceMatchConfig.productionDefault.enrolmentMinIntraSimilarity) {
+        lastFailure =
+            'Inconsistent frames during capture (similarity ${(minSim * 100).toStringAsFixed(1)}%). Hold steady and retry.';
+        onStatus(lastFailure);
+        await Future.delayed(const Duration(milliseconds: 220));
+        continue;
+      }
+    }
+
+    collected.add(frame.embedding);
+    livenessFeatures.add(frame.livenessFeatures);
     if (collected.length < targetCount) {
       await Future.delayed(const Duration(milliseconds: 220));
     }
@@ -2559,9 +3182,14 @@ Future<List<List<double>>> _captureArcFaceTemplateBatch({
 
   if (collected.length < targetCount) {
     throw Exception(
-      'Captured only ${collected.length}/$targetCount clear single-face frames. '
-      'Keep one face centered and well-lit, then retry.',
+      'Captured only ${collected.length}/$targetCount quality-verified frames. '
+      'Last issue: $lastFailure',
     );
+  }
+
+  final livenessRes = LivenessChecker.verifyBurstLiveness(livenessFeatures);
+  if (!livenessRes.isLive) {
+    throw Exception('Enrolment liveness check failed: ${livenessRes.reason}');
   }
   return collected;
 }

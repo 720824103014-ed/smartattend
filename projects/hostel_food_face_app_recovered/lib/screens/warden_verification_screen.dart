@@ -1,10 +1,11 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 import 'package:face_detection_tflite/face_detection_tflite.dart' as face_tflite;
 import 'package:flutter/material.dart';
 import 'package:flutter_litert/flutter_litert.dart' show rotationForFrame;
-import 'package:image/image.dart' as img;
 
 import '../face_embedding_service.dart';
 import '../services/api_service.dart';
@@ -26,20 +27,31 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
   face_tflite.FaceDetector? _faceDetector;
   FaceEmbeddingService? _embeddingService;
 
+  static const int _maxBadFrameRetries = 5;
+
   bool _isDetecting = false;
-  bool _isProcessingMatch = false;
+  bool _isDisposing = false;
   int _faceCount = 0;
-  int _stableFaceFrames = 0;
+  DateTime? _lastFrameProcessedAt;
   DateTime? _cooldownUntil;
-  String _statusMessage = 'Initializing camera & face model...';
+  String _statusMessage = 'Initializing camera & ArcFace model...';
+
+  ConsecutiveMatchTracker _matchTracker = ConsecutiveMatchTracker(
+    requiredFrames: SyncService.instance.matchConfig.requiredConsecutiveFrames,
+  );
+  final List<FrameLivenessFeatures> _livenessFrames = [];
+  int _consecutiveUnsureFrames = 0;
+  int _consecutiveDecodeErrors = 0;
+  bool _manualFallbackShownForStreak = false;
 
   Map<String, dynamic>? _lastResultStudent;
   double? _lastMatchConfidence;
-  String? _lastOutcomeStatus; // 'synced', 'offline_queued', 'duplicate'
+  String? _lastOutcomeStatus; // 'synced', 'offline_queued', 'duplicate', 'unsure'
   String? _lastOutcomeMessage;
 
   int _pendingOfflineCount = 0;
-  int _syncedTemplateCount = 0;
+  int _arcFaceTemplateCount = 0;
+  int _needsReenrollmentCount = 0;
   bool _isSyncingData = false;
   String _wardenName = 'Warden';
   String _assignedHostel = 'Hostel';
@@ -57,7 +69,17 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
 
   @override
   void dispose() {
-    _cameraController?.dispose();
+    _isDisposing = true;
+    final ctrl = _cameraController;
+    _cameraController = null;
+    if (ctrl != null) {
+      if (ctrl.value.isStreamingImages) {
+        try {
+          unawaited(ctrl.stopImageStream().catchError((_) {}));
+        } catch (_) {}
+      }
+      ctrl.dispose();
+    }
     _faceDetector?.dispose();
     _faceDetector = null;
     _embeddingService?.close();
@@ -88,6 +110,7 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
 
   Future<void> _initServices() async {
     _embeddingService = FaceEmbeddingService();
+    await _embeddingService!.loadArcFaceModel();
     await _initCamera();
     await SyncService.instance.loadFaceCacheFromSqlite();
     _refreshLocalTemplateStats();
@@ -98,9 +121,13 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
 
   void _refreshLocalTemplateStats() {
     final cached = SyncService.instance.cachedFaces;
-    final count = cached.where((s) => s.embedding != null && s.embedding!.isNotEmpty).length;
+    final arcCount = cached.where((s) => s.hasArcFace).length;
+    final reenrollCount = cached.where((s) => s.needsArcFaceReenrollment).length;
     if (mounted) {
-      setState(() => _syncedTemplateCount = count);
+      setState(() {
+        _arcFaceTemplateCount = arcCount;
+        _needsReenrollmentCount = reenrollCount;
+      });
     }
   }
 
@@ -113,7 +140,7 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
       }
 
       final camera = cameras.firstWhere(
-        (c) => c.lensDirection == CameraLensDirection.front,
+        (c) => c.lensDirection == CameraLensDirection.back,
         orElse: () => cameras.first,
       );
 
@@ -121,12 +148,16 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
         camera,
         ResolutionPreset.medium,
         enableAudio: false,
-        imageFormatGroup: ImageFormatGroup.yuv420,
+        imageFormatGroup: Platform.isAndroid
+            ? ImageFormatGroup.yuv420
+            : (Platform.isIOS ? ImageFormatGroup.bgra8888 : null),
       );
       _cameraController = controller;
 
       _faceDetector = await face_tflite.FaceDetector.create(
-        model: face_tflite.FaceDetectionModel.frontCamera,
+        model: camera.lensDirection == CameraLensDirection.back
+            ? face_tflite.FaceDetectionModel.backCamera
+            : face_tflite.FaceDetectionModel.frontCamera,
         minFaceSize: 0.12,
       );
 
@@ -145,197 +176,227 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
     }
   }
 
+  void _handleBadFrameError() {
+    _resetVerificationStreak();
+    _consecutiveDecodeErrors++;
+    final limitReached = _consecutiveDecodeErrors >= _maxBadFrameRetries;
+    if (!mounted) return;
+    setState(() {
+      _faceCount = 0;
+      if (limitReached) {
+        _lastResultStudent = null;
+        _lastOutcomeStatus = 'unsure';
+        _lastOutcomeMessage =
+            'Unable to read camera frames cleanly. Please use Manual Verify below.';
+        _statusMessage =
+            'Camera frame unavailable — use Manual Verify below.';
+        _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
+      } else {
+        _statusMessage =
+            'Camera frame unreadable — retrying ($_consecutiveDecodeErrors/$_maxBadFrameRetries)...';
+      }
+    });
+    if (limitReached && !_manualFallbackShownForStreak && mounted) {
+      _manualFallbackShownForStreak = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _lastOutcomeStatus == 'unsure') {
+          _openManualVerificationSheet();
+        }
+      });
+    }
+  }
+
   Future<void> _processCameraFrame(CameraImage image) async {
-    if (_isDetecting || _isProcessingMatch || _faceDetector == null) return;
+    if (_isDisposing ||
+        !mounted ||
+        _isDetecting ||
+        _faceDetector == null ||
+        _embeddingService == null ||
+        _cameraController == null ||
+        !_cameraController!.value.isInitialized) {
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastFrameProcessedAt != null &&
+        now.difference(_lastFrameProcessedAt!).inMilliseconds < 80) {
+      return;
+    }
     _isDetecting = true;
+    _lastFrameProcessedAt = now;
 
     try {
-      final List<face_tflite.Face> faces;
+      final inCooldown = _cooldownUntil != null && now.isBefore(_cooldownUntil!);
+      if (inCooldown) return;
+
+      final int rotDeg;
       if (Platform.isAndroid || Platform.isIOS) {
         final rotation = rotationForFrame(
           width: image.width,
           height: image.height,
           sensorOrientation: _cameraController!.description.sensorOrientation,
-          isFrontCamera: _cameraController!.description.lensDirection == CameraLensDirection.front,
+          isFrontCamera:
+              _cameraController!.description.lensDirection ==
+              CameraLensDirection.front,
           deviceOrientation: _cameraController!.value.deviceOrientation,
         );
-        faces = await _faceDetector!.detectFacesFromCameraImage(
-          image,
-          rotation: rotation,
-          mode: face_tflite.FaceDetectionMode.fast,
-          maxDim: 640,
-        );
+        rotDeg = FacePreprocessor.rotationToDegrees(rotation);
       } else {
-        faces = await _faceDetector!.detectFacesFromCameraImage(
-          image,
-          mode: face_tflite.FaceDetectionMode.fast,
-          maxDim: 640,
-        );
+        rotDeg = 0;
       }
 
-      if (!mounted) return;
+      final matchCfg = SyncService.instance.matchConfig;
+      final qualCfg = SyncService.instance.qualityConfig;
+      final liveCfg = SyncService.instance.livenessConfig;
+      if (_matchTracker.requiredFrames != matchCfg.requiredConsecutiveFrames) {
+        _matchTracker = ConsecutiveMatchTracker(
+          requiredFrames: matchCfg.requiredConsecutiveFrames,
+        );
+        _livenessFrames.clear();
+      }
 
-      final inCooldown = _cooldownUntil != null && DateTime.now().isBefore(_cooldownUntil!);
+      // Unified preprocessing: converts CameraImage into exact upright RGB canonical frame
+      final extraction = await _embeddingService!.processCameraImageFrame(
+        image,
+        rotationDegrees: rotDeg,
+        detector: _faceDetector!,
+        qualityConfig: qualCfg,
+        livenessConfig: liveCfg,
+        sourceLabel: 'wardenVerification',
+      );
 
-      if (faces.isEmpty) {
-        _stableFaceFrames = 0;
+      if (!mounted || _isDisposing) return;
+
+      if (extraction.isDecodeError) {
+        _handleBadFrameError();
+        return;
+      }
+
+      _consecutiveDecodeErrors = 0;
+      _manualFallbackShownForStreak = false;
+
+      if (!extraction.ok || extraction.frame == null) {
+        _resetVerificationStreak();
+        final reason = extraction.failureReason ?? 'Waiting for clear face...';
+        if (extraction.faceCount == 0) {
+          _consecutiveUnsureFrames = 0;
+        } else {
+          _consecutiveUnsureFrames++;
+        }
         setState(() {
-          _faceCount = 0;
-          if (!inCooldown) {
-            _statusMessage = 'Auto-scan ready – No face detected';
+          _faceCount = extraction.faceCount;
+          _statusMessage = reason;
+          if (_consecutiveUnsureFrames >= 3) {
+            _lastResultStudent = null;
+            _lastOutcomeStatus = 'unsure';
+            _lastOutcomeMessage = reason;
           }
         });
-      } else if (faces.length == 1) {
-        _stableFaceFrames++;
+        return;
+      }
+
+      final fastGallery = SyncService.instance.fastGallery;
+      if (_arcFaceTemplateCount == 0 || fastGallery.isEmpty) {
+        _resetVerificationStreak();
         setState(() {
           _faceCount = 1;
-          if (!inCooldown) {
-            _statusMessage = 'Face detected – Identifying automatically...';
+          _statusMessage =
+              'No ArcFace 128-d templates synced ($_needsReenrollmentCount need re-enrolment). Use Manual or Sync.';
+          _lastResultStudent = null;
+          _lastOutcomeStatus = 'unsure';
+          _lastOutcomeMessage = _statusMessage;
+        });
+        return;
+      }
+
+      final frame = extraction.frame!;
+      final result = _embeddingService!.matchEmbeddingFast(
+        liveEmbedding: frame.embedding,
+        gallery: fastGallery,
+        verifiedThreshold: matchCfg.verifiedThreshold,
+        singleCandidateThreshold: matchCfg.singleCandidateThreshold,
+        ambiguousFloor: matchCfg.ambiguousFloor,
+        minMargin: matchCfg.minMargin,
+      );
+
+      if (result.decision != MatchDecision.verified ||
+          result.matchedStudent == null) {
+        _resetVerificationStreak();
+        _consecutiveUnsureFrames++;
+        setState(() {
+          _faceCount = 1;
+          _statusMessage = result.reason;
+          if (_consecutiveUnsureFrames >= 2) {
+            _lastResultStudent = null;
+            _lastOutcomeStatus = 'unsure';
+            _lastOutcomeMessage = result.reason;
           }
         });
-
-        // Trigger automatic identification & attendance marking after 2 stable frames
-        if (!inCooldown && _stableFaceFrames >= 2) {
-          _stableFaceFrames = 0;
-          _isDetecting = false;
-          await _autoScanAndMarkAttendance();
-          return;
-        }
-      } else {
-        _stableFaceFrames = 0;
-        setState(() {
-          _faceCount = faces.length;
-          _statusMessage = '${faces.length} faces detected – Only 1 student at a time';
-        });
+        return;
       }
-    } catch (_) {
+
+      final uuid =
+          (result.matchedStudent!['student_uuid'] ?? result.matchedStudent!['id'])
+              .toString();
+      if (_matchTracker.currentCandidateUuid != null &&
+          _matchTracker.currentCandidateUuid != uuid) {
+        _livenessFrames.clear();
+      }
+      _livenessFrames.add(frame.livenessFeatures);
+
+      final consensus = _matchTracker.recordMatch(
+        studentUuid: uuid,
+        student: result.matchedStudent!,
+        score: result.bestScore,
+        margin: result.margin,
+      );
+
+      if (consensus == null) {
+        _consecutiveUnsureFrames = 0;
+        setState(() {
+          _faceCount = 1;
+          _statusMessage =
+              'Confirming identity (${_matchTracker.currentCount}/${_matchTracker.requiredFrames}) — keep looking & blink slightly';
+        });
+        return;
+      }
+
+      // Check temporal liveness across the consecutive agreeing frames
+      final livenessRes = LivenessChecker.verifyBurstLiveness(
+        _livenessFrames,
+        minTemporalMad: liveCfg.minTemporalMad,
+        maxGlareFraction: liveCfg.maxGlareFraction,
+        maxMoireRatio: liveCfg.maxMoireRatio,
+      );
+      _livenessFrames.clear();
+
+      if (!livenessRes.isLive) {
+        _consecutiveUnsureFrames++;
+        setState(() {
+          _faceCount = 1;
+          _lastResultStudent = null;
+          _lastOutcomeStatus = 'unsure';
+          _lastOutcomeMessage = livenessRes.reason;
+          _statusMessage = livenessRes.reason;
+        });
+        _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
+        return;
+      }
+
+      _consecutiveUnsureFrames = 0;
+      _cooldownUntil = DateTime.now().add(const Duration(seconds: 4));
+      await _markAttendanceAutomatically(
+        consensus.student,
+        matchScore: consensus.avgScore,
+      );
+    } catch (e) {
+      FacePreprocessor.logCaptureDiagnostics(
+        stage: 'wardenVerificationCatch',
+        bytes: Uint8List(0),
+        note: 'error:$e',
+      );
+      _handleBadFrameError();
     } finally {
       _isDetecting = false;
-    }
-  }
-
-  Future<void> _autoScanAndMarkAttendance() async {
-    if (_isProcessingMatch || _cameraController == null || _faceDetector == null) return;
-
-    setState(() {
-      _isProcessingMatch = true;
-      _statusMessage = 'Recognizing face & marking $_selectedMeal...';
-    });
-
-    try {
-      if (_cameraController!.value.isStreamingImages) {
-        await _cameraController!.stopImageStream();
-      }
-
-      final photo = await _cameraController!.takePicture();
-      final bytes = await File(photo.path).readAsBytes();
-      final decoded = img.decodeImage(bytes);
-      if (decoded == null) {
-        _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
-        if (mounted) setState(() => _statusMessage = 'Invalid camera frame – Try again');
-        return;
-      }
-
-      final faces = await _faceDetector!.detectFacesFromBytes(
-        bytes,
-        mode: face_tflite.FaceDetectionMode.standard,
-      );
-      if (faces.length != 1) {
-        _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
-        if (mounted) {
-          setState(() {
-            _statusMessage = faces.isEmpty
-                ? 'No clear face detected – Look straight at camera'
-                : 'Multiple faces detected – One person at a time';
-          });
-        }
-        return;
-      }
-
-      final qualityError = FaceEmbeddingService.validateFaceQuality(
-        faces.first,
-        imageWidth: decoded.width,
-        imageHeight: decoded.height,
-      );
-      if (qualityError != null) {
-        _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
-        if (mounted) setState(() => _statusMessage = qualityError);
-        return;
-      }
-
-      final cached = SyncService.instance.cachedFaces;
-      if (_syncedTemplateCount == 0 || cached.isEmpty) {
-        _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
-        if (mounted) {
-          setState(() => _statusMessage = 'No face templates synced yet – Tap Sync above');
-        }
-        return;
-      }
-
-      final useArcFace = cached.any((s) => s.hasArcFace);
-      List<double>? liveEmbedding;
-      if (useArcFace) {
-        await _embeddingService!.loadArcFaceModel();
-        liveEmbedding = _embeddingService!.getArcFaceEmbeddingFromImage(
-          decoded,
-          face: faces.first,
-        );
-      } else {
-        liveEmbedding = await _embeddingService!.getEmbedding(
-          photo.path,
-          detector: _faceDetector,
-        );
-      }
-
-      if (liveEmbedding == null) {
-        _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
-        if (mounted) {
-          setState(() => _statusMessage = 'Could not align face cleanly – Hold steady');
-        }
-        return;
-      }
-
-      final result = _embeddingService!.matchEmbedding3Outcome(
-        liveEmbedding: liveEmbedding,
-        candidates: cached.map((e) => e.toMap()),
-        verifiedThreshold: useArcFace ? 0.58 : 0.83,
-        ambiguousFloor: useArcFace ? 0.45 : 0.72,
-        minMargin: useArcFace ? 0.08 : 0.05,
-      );
-
-      if (result.decision == MatchDecision.verified && result.matchedStudent != null) {
-        await _markAttendanceAutomatically(
-          result.matchedStudent!,
-          matchScore: result.bestScore,
-        );
-        _cooldownUntil = DateTime.now().add(const Duration(seconds: 4));
-      } else {
-        _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
-        if (mounted) {
-          setState(() {
-            _lastResultStudent = null;
-            _lastOutcomeStatus = result.decision == MatchDecision.ambiguous
-                ? 'AMBIGUOUS'
-                : 'UNKNOWN';
-            _lastOutcomeMessage = result.reason;
-            _statusMessage = result.reason;
-          });
-        }
-      }
-    } catch (e) {
-      _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
-      if (mounted) {
-        setState(() => _statusMessage = 'Scan error: $e');
-      }
-    } finally {
-      if (_cameraController != null && _cameraController!.value.isInitialized && !_cameraController!.value.isStreamingImages) {
-        try {
-          await _cameraController!.startImageStream(_processCameraFrame);
-        } catch (_) {}
-      }
-      if (mounted) {
-        setState(() => _isProcessingMatch = false);
-      }
     }
   }
 
@@ -361,6 +422,19 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
       year: int.tryParse(student['year']?.toString() ?? '1'),
       verificationMethod: method,
       matchScore: matchScore,
+      optimisticUpload: true,
+      onBackgroundUploadComplete: (bgStatus, bgMessage) {
+        if (!mounted) return;
+        _updatePendingOfflineCount();
+        setState(() {
+          if (_lastResultStudent != null &&
+              (_lastResultStudent!['student_uuid'] ?? _lastResultStudent!['id']) ==
+                  studentUuid) {
+            _lastOutcomeStatus = bgStatus;
+            _lastOutcomeMessage = bgMessage;
+          }
+        });
+      },
     );
 
     await _updatePendingOfflineCount();
@@ -379,7 +453,7 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
           : 'Marked $_selectedMeal for $name';
     });
 
-    if (status == 'synced') {
+    if (status == 'synced' || status == 'optimistic_queued') {
       _showMessage(message, Colors.green);
     } else if (status == 'offline_queued') {
       _showMessage(message, Colors.blue.shade700);
@@ -439,6 +513,159 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
     }
   }
 
+  void _resetVerificationStreak() {
+    _matchTracker.reset();
+    _livenessFrames.clear();
+  }
+
+  Future<void> _openManualVerificationSheet() async {
+    _filterStudentsList('');
+    _manualSearchController.clear();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) {
+        String q = '';
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final all = SyncService.instance.cachedFaces
+                .where((s) => s.isActive)
+                .toList()
+              ..sort((a, b) {
+                // Prioritize students who need ArcFace re-enrolment at top
+                final aNeeds = a.needsArcFaceReenrollment ? 0 : 1;
+                final bNeeds = b.needsArcFaceReenrollment ? 0 : 1;
+                if (aNeeds != bNeeds) return aNeeds.compareTo(bNeeds);
+                return a.name.compareTo(b.name);
+              });
+            final matches = (q.isEmpty
+                    ? all
+                    : all.where((s) {
+                        final n = s.name.toLowerCase();
+                        final r = s.rollNumber.toLowerCase();
+                        return n.contains(q.toLowerCase()) ||
+                            r.contains(q.toLowerCase());
+                      }))
+                .toList();
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.only(
+                  left: 16,
+                  right: 16,
+                  top: 16,
+                  bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
+                ),
+                child: SizedBox(
+                  height: MediaQuery.of(ctx).size.height * 0.65,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const Text(
+                        'Manual Verification (Recorded as Manual)',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      const Text(
+                        'Students awaiting ArcFace re-enrolment (192-d legacy / missing) are listed first.',
+                        style: TextStyle(fontSize: 12, color: Colors.black54),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        autofocus: true,
+                        decoration: const InputDecoration(
+                          hintText: 'Search student name or roll number...',
+                          prefixIcon: Icon(Icons.search),
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (v) => setModalState(() => q = v.trim()),
+                      ),
+                      const SizedBox(height: 12),
+                      Expanded(
+                        child: matches.isEmpty
+                            ? const Center(child: Text('No matching students.'))
+                            : ListView.builder(
+                                itemCount: matches.length,
+                                itemBuilder: (_, idx) {
+                                  final cachedStu = matches[idx];
+                                  final st = cachedStu.toMap();
+                                  final reEnrolBadge = cachedStu.hasLegacyOnly
+                                      ? ' • Legacy 192-d (Re-enrol)'
+                                      : (cachedStu.needsArcFaceReenrollment
+                                          ? ' • Needs ArcFace'
+                                          : '');
+                                  return ListTile(
+                                    leading: CircleAvatar(
+                                      backgroundColor:
+                                          cachedStu.needsArcFaceReenrollment
+                                              ? Colors.amber.shade100
+                                              : null,
+                                      child: Icon(
+                                        Icons.person,
+                                        color: cachedStu.needsArcFaceReenrollment
+                                            ? Colors.amber.shade900
+                                            : null,
+                                      ),
+                                    ),
+                                    title: Text(cachedStu.name),
+                                    subtitle: Text(
+                                      'Roll: ${cachedStu.rollNumber} • Hostel ${cachedStu.hostelCode}$reEnrolBadge',
+                                    ),
+                                    trailing: ElevatedButton(
+                                      onPressed: () async {
+                                        Navigator.of(ctx).pop();
+                                        await _markAttendanceAutomatically(
+                                          st,
+                                          matchScore: null,
+                                          method: 'Manual',
+                                        );
+                                      },
+                                      child: const Text('Mark Manual'),
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showLivenessLimitsInfo() {
+    final cfg = SyncService.instance.matchConfig;
+    final qual = SyncService.instance.qualityConfig;
+    final status = cfg.calibratedOnDataset ? 'Calibrated on consented dataset' : 'Provisional defaults (uncalibrated)';
+    showDialog<void>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Biometric & Liveness Limits'),
+        content: Text(
+          'Thresholds: $status\n'
+          'Verified >= ${cfg.verifiedThreshold.toStringAsFixed(2)} '
+          '(single-gallery >= ${cfg.singleCandidateThreshold.toStringAsFixed(2)}), '
+          'margin >= ${cfg.minMargin.toStringAsFixed(2)}, '
+          'frames=${cfg.requiredConsecutiveFrames}, '
+          'blur>=${qual.minSharpnessLaplacianVar.toStringAsFixed(0)}\n\n'
+          '${LivenessChecker.limitsExplanation}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
   String _formatDate(DateTime dt) {
     return '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
   }
@@ -452,6 +679,7 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
   Color _outcomeColor(String? status) {
     switch (status) {
       case 'synced':
+      case 'optimistic_queued':
         return const Color(0xFF16A34A);
       case 'offline_queued':
         return const Color(0xFF1D4ED8);
@@ -465,6 +693,7 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
   IconData _outcomeIcon(String? status) {
     switch (status) {
       case 'synced':
+      case 'optimistic_queued':
         return Icons.check_circle;
       case 'offline_queued':
         return Icons.cloud_upload_outlined;
@@ -484,13 +713,18 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('SmartAttend • Warden Auto-Scan', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
-            Text('$_wardenName • $_assignedHostel • $_syncedTemplateCount faces synced', style: const TextStyle(fontSize: 11, color: Colors.white70)),
+            const Text('SmartAttend • Warden Auto-Scan (Rear Cam)', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+            Text('$_wardenName • $_assignedHostel • $_arcFaceTemplateCount ArcFace${_needsReenrollmentCount > 0 ? ' ($_needsReenrollmentCount need re-enrol)' : ''}', style: const TextStyle(fontSize: 11, color: Colors.white70)),
           ],
         ),
         backgroundColor: const Color(0xFF0F766E),
         foregroundColor: Colors.white,
         actions: [
+          IconButton(
+            icon: const Icon(Icons.info_outline),
+            tooltip: 'Accuracy & Liveness Limits',
+            onPressed: _showLivenessLimitsInfo,
+          ),
           if (_pendingOfflineCount > 0)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
@@ -582,13 +816,13 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
                     Container(
                       width: double.infinity,
                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                      color: _isProcessingMatch
+                      color: _matchTracker.currentCount > 0
                           ? Colors.teal.shade100
                           : (_faceCount == 1 ? Colors.green.shade100 : Colors.grey.shade200),
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          if (_isProcessingMatch)
+                          if (_matchTracker.currentCount > 0)
                             const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF0F766E)))
                           else
                             Icon(_faceCount == 1 ? Icons.face : Icons.center_focus_strong, color: _faceCount == 1 ? Colors.green.shade800 : Colors.grey.shade700, size: 20),
@@ -610,6 +844,79 @@ class _WardenVerificationScreenState extends State<WardenVerificationScreen> {
                 ),
               ),
             ),
+
+            // ==================== UNSURE -> NOTHING MARKED + MANUAL FALLBACK ====================
+            if (_lastResultStudent == null && _lastOutcomeStatus == 'unsure')
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                child: Card(
+                  color: Colors.amber.shade50,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(color: Colors.orange.shade400, width: 1.5),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.warning_amber_rounded, color: Colors.orange.shade900),
+                            const SizedBox(width: 8),
+                            const Expanded(
+                              child: Text(
+                                'Not Verified — Nothing Marked',
+                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          _lastOutcomeMessage ?? 'Verification unsure.',
+                          style: TextStyle(color: Colors.grey.shade800, fontSize: 13),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                icon: const Icon(Icons.refresh),
+                                label: const Text('Retry Scan'),
+                                onPressed: () {
+                                  _resetVerificationStreak();
+                                  _consecutiveUnsureFrames = 0;
+                                  _consecutiveDecodeErrors = 0;
+                                  _manualFallbackShownForStreak = false;
+                                  setState(() {
+                                    _lastOutcomeStatus = null;
+                                    _lastOutcomeMessage = null;
+                                    _cooldownUntil = null;
+                                    _statusMessage = 'Ready — Look straight at camera';
+                                  });
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF0F766E),
+                                  foregroundColor: Colors.white,
+                                ),
+                                icon: const Icon(Icons.edit_note),
+                                label: const Text('Manual Verify'),
+                                onPressed: _openManualVerificationSheet,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
 
             // ==================== AUTOMATIC ATTENDANCE RESULT CARD ====================
             if (_lastResultStudent != null)
